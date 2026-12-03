@@ -12,6 +12,7 @@ export interface HelloFrame {
   device: string;
   extVersion: string;
   projects: ProjectInfo[];
+  tools?: unknown[];
 }
 
 export interface WelcomeFrame {
@@ -148,7 +149,8 @@ export function decodeFrame(
       if (
         typeof obj['device'] !== 'string' ||
         typeof obj['extVersion'] !== 'string' ||
-        !Array.isArray(obj['projects'])
+        !Array.isArray(obj['projects']) ||
+        (obj['tools'] !== undefined && !Array.isArray(obj['tools']))
       ) {
         return { ok: false, code: 'bad_frame', message: 'Invalid hello frame fields' };
       }

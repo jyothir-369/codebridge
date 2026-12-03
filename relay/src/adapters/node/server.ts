@@ -1,8 +1,11 @@
 import http from 'node:http';
+import url from 'node:url';
 import { handle } from '../../core/router.js';
 import { Ports, ToolDef, AuditEntry, KeyValue, RelayConfig } from '../../core/ports.js';
 import { DEFAULT_TOOLS } from '../../core/mcp.js';
 import { CallFrame, ResultFrame, ErrorFrame } from '@codebridge/shared';
+import { SessionManager } from '../../core/session.js';
+import { handleWebSocketUpgrade } from './websocket.js';
 
 class InMemoryStore implements KeyValue {
   private store = new Map<string, string>();
@@ -17,16 +20,23 @@ class InMemoryStore implements KeyValue {
   }
 }
 
-export class StubPorts implements Ports {
-  config: RelayConfig = {};
+export class NodePorts implements Ports {
+  config: RelayConfig = {
+    devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key',
+  };
   store: KeyValue = new InMemoryStore();
+  public sessionManager = new SessionManager();
   private auditLogs: AuditEntry[] = [];
 
   isOnline(): boolean {
-    return true;
+    return this.sessionManager.isOnline();
   }
 
   cachedTools(): ToolDef[] | null {
+    const cached = this.sessionManager.getCachedTools();
+    if (cached && Array.isArray(cached) && cached.length > 0) {
+      return cached as ToolDef[];
+    }
     return DEFAULT_TOOLS;
   }
 
@@ -44,6 +54,11 @@ export class StubPorts implements Ports {
   }
 
   async forward(call: CallFrame): Promise<ResultFrame | ErrorFrame> {
+    if (this.isOnline()) {
+      return await this.sessionManager.forward(call);
+    }
+
+    // Fallback stub handling for unit tests when offline
     if (call.tool === 'echo') {
       const text = call.args['text'] !== undefined ? String(call.args['text']) : JSON.stringify(call.args);
       return {
@@ -77,7 +92,7 @@ export class StubPorts implements Ports {
                   stack: ['TypeScript', 'Node.js'],
                   modules: ['shared', 'relay', 'extension'],
                   sampleFilesCount: 15,
-                  status: 'Phase 2 stub repository map',
+                  status: 'Stub repository map',
                 },
                 null,
                 2
@@ -98,9 +113,19 @@ export class StubPorts implements Ports {
   }
 }
 
-export function createServer(ports: Ports = new StubPorts(), port = 8787): http.Server {
+export function createServer(ports: NodePorts = new NodePorts(), port = 8787): http.Server {
   const server = http.createServer(async (req, res) => {
     try {
+      const parsedUrl = url.parse(req.url || '/', true);
+      const pathname = parsedUrl.pathname;
+
+      if (pathname === '/health') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({ status: 'ok', online: ports.isOnline() }));
+        return;
+      }
+
       const protocol = 'http';
       const host = req.headers.host || `127.0.0.1:${port}`;
       const fullUrl = `${protocol}://${host}${req.url || '/'}`;
@@ -151,8 +176,44 @@ export function createServer(ports: Ports = new StubPorts(), port = 8787): http.
     }
   });
 
+  server.on('upgrade', (req, socket, head) => {
+    const parsedUrl = url.parse(req.url || '', true);
+    if (parsedUrl.pathname === '/connect') {
+      const queryKey = parsedUrl.query['deviceKey'] as string | undefined;
+      const authHeader = req.headers['authorization'];
+      let providedKey = queryKey;
+      if (!providedKey && authHeader && authHeader.startsWith('Bearer ')) {
+        providedKey = authHeader.substring(7);
+      }
+
+      const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey;
+
+      if (devKey && providedKey !== devKey) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {
+        const sessionId = ports.randomId('s-');
+        ports.sessionManager.handleConnect(conn, sessionId);
+        conn.send({
+          type: 'welcome',
+          v: 1,
+          session: sessionId,
+          heartbeatMs: 25000,
+        });
+      });
+    } else {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+    }
+  });
+
   return server;
 }
+
+export { NodePorts as StubPorts };
 
 if (process.argv[1] && process.argv[1].endsWith('server.ts')) {
   const port = process.env['PORT'] ? parseInt(process.env['PORT'], 10) : 8787;

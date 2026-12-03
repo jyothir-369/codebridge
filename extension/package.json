@@ -1,13 +1,64 @@
 {
-  "name": "@codebridge/extension",
+  "name": "codebridge",
+  "displayName": "CodeBridge",
+  "description": "Connect web AI tools to your local VS Code workspace",
   "version": "1.0.0",
-  "private": true,
-  "type": "module",
+  "publisher": "codebridge",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/index.js",
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "watch": "tsc -w"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "codebridge.connect",
+        "title": "CodeBridge: Connect to Relay"
+      },
+      {
+        "command": "codebridge.disconnect",
+        "title": "CodeBridge: Disconnect"
+      },
+      {
+        "command": "codebridge.killSwitch",
+        "title": "CodeBridge: Kill Switch (Pause)"
+      }
+    ],
+    "configuration": {
+      "title": "CodeBridge",
+      "properties": {
+        "codebridge.relayUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:8787/connect",
+          "description": "URL of the CodeBridge relay WebSocket endpoint"
+        },
+        "codebridge.deviceKey": {
+          "type": "string",
+          "default": "dev-secret-key",
+          "description": "Device secret key for relay authentication"
+        },
+        "codebridge.projects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Enabled project names or workspace folders"
+        }
+      }
+    }
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0"
+  },
+  "dependencies": {
+    "@codebridge/shared": "file:../shared"
   }
 }

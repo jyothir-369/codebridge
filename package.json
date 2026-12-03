@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspaces",
-    "test": "node --test --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts",
+    "test": "node --test --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
     "lint": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p relay/tsconfig.json && tsc --noEmit -p extension/tsconfig.json",
     "dev:relay": "tsx relay/src/adapters/node/server.ts"
   },

@@ -73,6 +73,19 @@ export async function handleMcpRequest(
         ? params['protocolVersion']
         : MCP_PROTOCOL_VERSION;
 
+      const clientInfo = params['clientInfo'] && typeof params['clientInfo'] === 'object'
+        ? (params['clientInfo'] as Record<string, unknown>)
+        : undefined;
+      const clientName = clientInfo && typeof clientInfo['name'] === 'string'
+        ? String(clientInfo['name'])
+        : 'claude';
+
+      if (ports.setClientName) {
+        ports.setClientName(clientName);
+      } else {
+        (ports as any).clientName = clientName;
+      }
+
       const negotiatedVersion = clientProtocolVersion === MCP_PROTOCOL_VERSION
         ? MCP_PROTOCOL_VERSION
         : MCP_PROTOCOL_VERSION;
@@ -129,6 +142,7 @@ export async function handleMcpRequest(
         tool: toolName,
         args,
         deadlineMs: 20000,
+        client: ports.clientName || 'claude',
       };
 
       try {

@@ -27,6 +27,11 @@ export class NodePorts implements Ports {
   store: KeyValue = new InMemoryStore();
   public sessionManager = new SessionManager();
   private auditLogs: AuditEntry[] = [];
+  public clientName?: string;
+
+  setClientName(name: string): void {
+    this.clientName = name;
+  }
 
   isOnline(): boolean {
     return this.sessionManager.isOnline();

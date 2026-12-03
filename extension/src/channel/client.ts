@@ -206,7 +206,7 @@ export class CodeBridgeClient {
   private async executeToolCall(call: CallFrame) {
     if (!this.ws) return;
     try {
-      const resultData = await this.registry.execute(call.tool, call.args);
+      const resultData = await this.registry.execute(call.tool, call.args, call.client);
       // Check size for chunking (256KB inline max)
       const resJson = JSON.stringify(resultData);
       if (resJson.length > 262144) {

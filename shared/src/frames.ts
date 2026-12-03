@@ -29,6 +29,7 @@ export interface CallFrame {
   tool: string;
   args: Record<string, unknown>;
   deadlineMs: number;
+  client?: string;
 }
 
 export interface ResultFrame {
@@ -173,7 +174,8 @@ export function decodeFrame(
         typeof obj['tool'] !== 'string' ||
         !obj['args'] ||
         typeof obj['args'] !== 'object' ||
-        typeof obj['deadlineMs'] !== 'number'
+        typeof obj['deadlineMs'] !== 'number' ||
+        (obj['client'] !== undefined && typeof obj['client'] !== 'string')
       ) {
         return { ok: false, code: 'bad_frame', message: 'Invalid call frame fields' };
       }

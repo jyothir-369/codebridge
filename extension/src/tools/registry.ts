@@ -11,6 +11,10 @@ import { logAudit } from '../workspace/audit.js';
 import { Indexer } from '../index/indexer.js';
 import { buildRepoMap } from '../map/repo-map.js';
 import { findSymbol } from '../index/symbol-finder.js';
+import { loadMemoryNotes, appendMemoryNote, searchMemoryNotes, getLatestBrief, compactMemory } from '../memory/memory.js';
+import { changesSince, loadSnapshot } from '../memory/snapshot.js';
+import { generateProgressReport } from '../memory/milestones.js';
+import { savePlan } from '../memory/planner.js';
 
 export interface ToolDefinition {
   name: string;
@@ -25,7 +29,7 @@ export interface ToolDefinition {
   annotations?: {
     readOnlyHint?: boolean;
   };
-  handler: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+  handler: (args: Record<string, unknown>, client?: string) => Promise<unknown> | unknown;
 }
 
 export class ToolRegistry {
@@ -424,6 +428,250 @@ export class ToolRegistry {
         };
       },
     });
+
+    this.register({
+      name: 'resume_context',
+      title: 'Resume Context',
+      description: 'Call first in a new conversation to load prior memory notes, brief, changed files since last session, and open questions',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.buildFullIndex();
+        const currentFiles = indexer.getStore().getAll();
+
+        const notes = loadMemoryNotes(rootPath);
+        const brief = getLatestBrief(notes);
+        const changes = changesSince(rootPath, currentFiles);
+        const searchedNotes = searchMemoryNotes(notes, undefined, undefined, currentFiles);
+        const openQuestions = searchedNotes.filter(n => n.kind === 'question');
+        const nonBriefNotes = searchedNotes.filter(n => n.kind !== 'brief');
+
+        const payload = JSON.stringify(
+          {
+            brief,
+            last_session: loadSnapshot(rootPath)?.at || null,
+            notes: nonBriefNotes,
+            changed_since: changes,
+            open_questions: openQuestions,
+          },
+          null,
+          2
+        );
+        const budgeted = enforceBudget(payload);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'resume_context',
+          argsSummary: '{}',
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'remember',
+      title: 'Remember Note',
+      description: 'Store an important finding, decision, question, or brief before finishing the conversation',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          topic: { type: 'string', description: 'Topic (max 80 chars)' },
+          note: { type: 'string', description: 'Note text (max 4000 chars)' },
+          files: { type: 'array', items: { type: 'string' }, description: 'Optional related file paths' },
+          kind: { type: 'string', enum: ['note', 'decision', 'question', 'brief'], description: 'Note kind' },
+        },
+        required: ['topic', 'note'],
+      },
+      handler: async (args, client) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.buildFullIndex();
+        const currentFiles = indexer.getStore().getAll();
+
+        const topic = String(args['topic'] || '');
+        const noteText = String(args['note'] || '');
+        const filesArg = Array.isArray(args['files']) ? args['files'].map(String) : undefined;
+        const kindArg = (['note', 'decision', 'question', 'brief'].includes(String(args['kind'])) ? args['kind'] : 'note') as any;
+
+        const appendInput: {
+          topic: string;
+          note: string;
+          kind?: 'note' | 'decision' | 'question' | 'brief';
+          by?: string;
+          files?: string[];
+        } = {
+          topic,
+          note: noteText,
+          kind: kindArg,
+          by: client || 'claude',
+        };
+        if (Array.isArray(args['files'])) {
+          appendInput.files = args['files'].map(String);
+        }
+
+        const stored = appendMemoryNote(rootPath, appendInput, currentFiles);
+
+        if (kindArg === 'brief') {
+          compactMemory(rootPath);
+        }
+
+        const responseText = JSON.stringify({ success: true, id: stored.id, topic: stored.topic, kind: stored.kind });
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'remember',
+          argsSummary: JSON.stringify({ topic, kind: kindArg }),
+          bytesReturned: Buffer.byteLength(responseText, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: responseText }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'recall',
+      title: 'Recall Memory',
+      description: 'Search project memory notes and decisions by query or topic',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          query: { type: 'string', description: 'Search query string' },
+          topic: { type: 'string', description: 'Topic filter' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.buildFullIndex();
+        const currentFiles = indexer.getStore().getAll();
+
+        const query = typeof args['query'] === 'string' ? args['query'] : undefined;
+        const topic = typeof args['topic'] === 'string' ? args['topic'] : undefined;
+
+        const notes = loadMemoryNotes(rootPath);
+        const results = searchMemoryNotes(notes, query, topic, currentFiles);
+
+        const payload = JSON.stringify({ notes: results, count: results.length }, null, 2);
+        const budgeted = enforceBudget(payload);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'recall',
+          argsSummary: JSON.stringify({ query, topic }),
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'progress_report',
+      title: 'Progress Report',
+      description: 'Get project progress report based on milestones or modules',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.buildFullIndex();
+
+        const reportJson = generateProgressReport(rootPath, { files: indexer.getStore().getAll() });
+        const budgeted = enforceBudget(reportJson);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'progress_report',
+          argsSummary: '{}',
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'save_plan',
+      title: 'Save Plan',
+      description: 'Save an implementation plan in .planner/ without overwriting existing files',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          title: { type: 'string', description: 'Plan title' },
+          markdown: { type: 'string', description: 'Plan markdown content' },
+        },
+        required: ['title', 'markdown'],
+      },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const title = String(args['title'] || '');
+        const markdown = String(args['markdown'] || '');
+
+        if (!title || !markdown) {
+          throw new Error('bad_args: title and markdown are required for save_plan');
+        }
+
+        const savedPath = savePlan(rootPath, title, markdown);
+        const resText = JSON.stringify({ success: true, path: savedPath });
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'save_plan',
+          argsSummary: JSON.stringify({ title }),
+          bytesReturned: Buffer.byteLength(resText, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: resText }],
+        };
+      },
+    });
   }
 
   public register(tool: ToolDefinition) {
@@ -465,11 +713,11 @@ export class ToolRegistry {
     return list;
   }
 
-  public async execute(name: string, args: Record<string, unknown>): Promise<unknown> {
+  public async execute(name: string, args: Record<string, unknown>, client?: string): Promise<unknown> {
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`unknown_tool: Tool ${name} not found`);
     }
-    return await tool.handler(args);
+    return await tool.handler(args, client);
   }
 }

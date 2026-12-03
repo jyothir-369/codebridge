@@ -1,7 +1,12 @@
 import * as vscode from 'vscode';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { ToolRegistry } from './tools/registry.js';
 import { CodeBridgeClient } from './channel/client.js';
 import { StatusBarManager } from './ui/status-bar.js';
+import { saveSnapshot } from './memory/snapshot.js';
+import { getEnabledProjects } from './workspace/projects.js';
+import { IndexStore } from './index/store.js';
 
 let client: CodeBridgeClient | undefined;
 let statusBarManager: StatusBarManager | undefined;
@@ -10,6 +15,8 @@ export function activate(context: vscode.ExtensionContext) {
   const registry = new ToolRegistry();
   client = new CodeBridgeClient(registry);
   statusBarManager = new StatusBarManager(client);
+
+  checkAndOfferGitExclude();
 
   context.subscriptions.push(
     vscode.commands.registerCommand('codebridge.connect', () => {
@@ -40,6 +47,56 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  try {
+    const projects = getEnabledProjects();
+    for (const proj of projects) {
+      try {
+        const store = new IndexStore(proj.rootPath);
+        const filesMap: Record<string, string> = {};
+        for (const [p, entry] of Object.entries(store.getAll())) {
+          filesMap[p] = entry.hash;
+        }
+        saveSnapshot(proj.rootPath, filesMap);
+      } catch {}
+    }
+  } catch {}
+
   client?.disconnect();
   statusBarManager?.dispose();
+}
+
+function checkAndOfferGitExclude() {
+  const workspaceFolders = vscode.workspace.workspaceFolders || [];
+  for (const folder of workspaceFolders) {
+    const rootPath = folder.uri.fsPath;
+    const gitDir = path.join(rootPath, '.git');
+    if (fs.existsSync(gitDir)) {
+      const excludePath = path.join(gitDir, 'info', 'exclude');
+      try {
+        let content = '';
+        if (fs.existsSync(excludePath)) {
+          content = fs.readFileSync(excludePath, 'utf-8');
+        }
+        if (!content.includes('.codebridge')) {
+          vscode.window
+            .showInformationMessage(
+              `CodeBridge: Add .codebridge/ to .git/info/exclude for project "${folder.name}" so memory files are not tracked in git?`,
+              'Yes',
+              'No'
+            )
+            .then(choice => {
+              if (choice === 'Yes') {
+                const infoDir = path.dirname(excludePath);
+                if (!fs.existsSync(infoDir)) {
+                  fs.mkdirSync(infoDir, { recursive: true });
+                }
+                const addition = (content.endsWith('\n') || content === '' ? '' : '\n') + '.codebridge/\n';
+                fs.appendFileSync(excludePath, addition, 'utf-8');
+                vscode.window.showInformationMessage('CodeBridge: Added .codebridge/ to .git/info/exclude.');
+              }
+            });
+        }
+      } catch {}
+    }
+  }
 }

@@ -46,4 +46,6 @@ export interface Ports {
   config: RelayConfig;
   audit(entry: AuditEntry): void;
   store: KeyValue;
+  clientName?: string;
+  setClientName?(name: string): void;
 }

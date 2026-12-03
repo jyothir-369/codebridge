@@ -1,0 +1,118 @@
+import { Ports } from './ports.js';
+import { handleMcpRequest } from './mcp.js';
+import {
+  JsonRpcResponse,
+  makeError,
+  JSONRPC_PARSE_ERROR,
+  JSONRPC_INVALID_REQUEST,
+} from '@codebridge/shared';
+
+export async function handle(request: Request, ports: Ports): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  if (path === '/health') {
+    if (method !== 'GET' && method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    return new Response(JSON.stringify({ status: 'ok', time: ports.now() }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  if (path === '/mcp') {
+    if (method === 'GET') {
+      return new Response('Method Not Allowed', {
+        status: 405,
+        headers: { 'Allow': 'POST, OPTIONS' },
+      });
+    }
+
+    if (method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, MCP-Protocol-Version, Mcp-Session-Id',
+        },
+      });
+    }
+
+    if (method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    let bodyText = '';
+    try {
+      bodyText = await request.text();
+    } catch {
+      const errRes = makeError(null, JSONRPC_INVALID_REQUEST, 'Failed to read request body');
+      return new Response(JSON.stringify(errRes), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    const bytes = Buffer.byteLength(bodyText, 'utf8');
+    if (bytes > 65536) {
+      const errRes = makeError(null, JSONRPC_INVALID_REQUEST, 'Request body exceeds 64 KB limit');
+      return new Response(JSON.stringify(errRes), {
+        status: 413,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      const errRes = makeError(null, JSONRPC_PARSE_ERROR, 'Parse error: invalid JSON');
+      return new Response(JSON.stringify(errRes), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        const errRes = makeError(null, JSONRPC_INVALID_REQUEST, 'Empty batch request');
+        return new Response(JSON.stringify(errRes), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+
+      const results: (JsonRpcResponse | null)[] = [];
+      for (const item of parsed) {
+        const res = await handleMcpRequest(item, ports);
+        if (res !== null) {
+          results.push(res);
+        }
+      }
+
+      if (results.length === 0) {
+        return new Response(null, { status: 202 });
+      }
+
+      return new Response(JSON.stringify(results), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    const responseObj = await handleMcpRequest(parsed, ports);
+    if (responseObj === null) {
+      return new Response(null, { status: 202 });
+    }
+
+    return new Response(JSON.stringify(responseObj), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  return new Response('Not Found', { status: 404 });
+}

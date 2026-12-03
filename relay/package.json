@@ -3,8 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "dependencies": {
+    "@codebridge/shared": "*"
+  },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "dev": "tsx src/adapters/node/server.ts"
   },
   "devDependencies": {
     "@types/node": "^20.11.0"

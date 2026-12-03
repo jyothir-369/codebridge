@@ -8,6 +8,9 @@ import { getDiagnostics } from '../workspace/diagnostics.js';
 import { readPage, decodeCursor } from '../context/paging.js';
 import { enforceBudget } from '../context/budget.js';
 import { logAudit } from '../workspace/audit.js';
+import { Indexer } from '../index/indexer.js';
+import { buildRepoMap } from '../map/repo-map.js';
+import { findSymbol } from '../index/symbol-finder.js';
 
 export interface ToolDefinition {
   name: string;
@@ -27,9 +30,21 @@ export interface ToolDefinition {
 
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
+  private indexers = new Map<string, Indexer>();
 
   constructor() {
     this.registerDefaults();
+  }
+
+  private getIndexerForProject(proj: ProjectInfo): Indexer {
+    let indexer = this.indexers.get(proj.id);
+    if (!indexer) {
+      indexer = new Indexer(proj.rootPath);
+      // Kick off index build asynchronously
+      indexer.buildFullIndex().catch(() => {});
+      this.indexers.set(proj.id, indexer);
+    }
+    return indexer;
   }
 
   private resolveProject(projectIdentifier?: string): ProjectInfo {
@@ -317,6 +332,89 @@ export class ToolRegistry {
           time: new Date().toISOString(),
           tool: 'diagnostics',
           argsSummary: JSON.stringify({ path: filePathFilter }),
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'repo_map',
+      title: 'Repository Map',
+      description: 'Get a concise overview of the codebase architecture, entry points, and module exports',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          depth: { type: 'number', description: 'Directory depth (default 2)' },
+          path: { type: 'string', description: 'Optional subpath filter' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const depth = typeof args['depth'] === 'number' ? args['depth'] : 2;
+        const subpath = typeof args['path'] === 'string' ? args['path'] : undefined;
+
+        const indexer = this.getIndexerForProject(proj);
+        // Ensure index is built/loaded
+        await indexer.buildFullIndex();
+
+        const mapText = buildRepoMap(proj.rootPath, indexer.getStore(), { depth, path: subpath });
+        const budgeted = enforceBudget(mapText);
+
+        logAudit(proj.rootPath, {
+          time: new Date().toISOString(),
+          tool: 'repo_map',
+          argsSummary: JSON.stringify({ depth, path: subpath }),
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'find_symbol',
+      title: 'Find Symbol',
+      description: 'Find functions, classes, interfaces, and methods by name, with optional references',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          name: { type: 'string', description: 'Symbol name to search for' },
+          kind: { type: 'string', description: 'Optional symbol kind (function, class, method, interface, type, enum, const)' },
+          references: { type: 'boolean', description: 'Whether to find references across the codebase' },
+        },
+        required: ['name'],
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const name = String(args['name'] || '');
+        const kind = typeof args['kind'] === 'string' ? args['kind'] : undefined;
+        const references = Boolean(args['references']);
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.buildFullIndex();
+
+        const symbols = findSymbol(proj.rootPath, indexer.getStore(), { name, kind, references });
+        const jsonStr = JSON.stringify({ symbols, count: symbols.length }, null, 2);
+        const budgeted = enforceBudget(jsonStr);
+
+        logAudit(proj.rootPath, {
+          time: new Date().toISOString(),
+          tool: 'find_symbol',
+          argsSummary: JSON.stringify({ name, kind, references }),
           bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
           redactedCount: 0,
         });

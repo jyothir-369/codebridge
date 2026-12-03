@@ -1,0 +1,21 @@
+{
+  "name": "codebridge",
+  "version": "1.0.0",
+  "description": "A self-built channel that lets web AI tools read, understand and remember a local codebase",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "relay",
+    "extension"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "test": "node --test --import tsx shared/test/**/*.test.ts",
+    "lint": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p relay/tsconfig.json && tsc --noEmit -p extension/tsconfig.json"
+  },
+  "devDependencies": {
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3",
+    "@types/node": "^20.11.0"
+  }
+}

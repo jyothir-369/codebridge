@@ -1,0 +1,24 @@
+# Ignore all Markdown files
+*.md
+
+# Keep README
+!README.md
+
+# Ignore demo HTML
+channel-workflow-demo.html
+
+# Dependencies and build outputs
+node_modules/
+dist/
+out/
+coverage/
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Local CodeBridge data
+.codebridge/

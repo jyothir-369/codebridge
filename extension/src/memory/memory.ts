@@ -169,3 +169,9 @@ export function compactMemory(projectRoot: string): void {
   const compacted = latestBrief ? [latestBrief, ...others] : others;
   saveMemoryNotes(projectRoot, compacted);
 }
+
+export function deleteMemoryNote(projectRoot: string, noteId: string): void {
+  const notes = loadMemoryNotes(projectRoot);
+  const filtered = notes.filter(n => n.id !== noteId);
+  saveMemoryNotes(projectRoot, filtered);
+}

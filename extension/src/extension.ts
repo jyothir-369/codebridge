@@ -7,6 +7,8 @@ import { StatusBarManager } from './ui/status-bar.js';
 import { saveSnapshot } from './memory/snapshot.js';
 import { getEnabledProjects } from './workspace/projects.js';
 import { IndexStore } from './index/store.js';
+import { ControlPanelManager } from './ui/panel.js';
+import { copyContextPack } from './export/context-pack.js';
 
 let client: CodeBridgeClient | undefined;
 let statusBarManager: StatusBarManager | undefined;
@@ -33,6 +35,14 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('codebridge.showMenu', () => {
       statusBarManager?.showMenu();
+    }),
+    vscode.commands.registerCommand('codebridge.openPanel', () => {
+      if (client) {
+        ControlPanelManager.createOrShow(context.extensionUri, client);
+      }
+    }),
+    vscode.commands.registerCommand('codebridge.copyContextPack', async () => {
+      await copyContextPack();
     }),
     {
       dispose: () => {

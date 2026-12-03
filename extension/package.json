@@ -28,6 +28,14 @@
       {
         "command": "codebridge.killSwitch",
         "title": "CodeBridge: Kill Switch (Pause)"
+      },
+      {
+        "command": "codebridge.openPanel",
+        "title": "CodeBridge: Open Control Panel"
+      },
+      {
+        "command": "codebridge.copyContextPack",
+        "title": "CodeBridge: Copy Context Pack (for Grok/Perplexity)"
       }
     ],
     "configuration": {

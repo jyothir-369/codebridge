@@ -1,5 +1,6 @@
 import http from 'node:http';
 import url from 'node:url';
+import crypto from 'node:crypto';
 import { handle } from '../../core/router.js';
 import { Ports, ToolDef, AuditEntry, KeyValue, RelayConfig } from '../../core/ports.js';
 import { DEFAULT_TOOLS } from '../../core/mcp.js';
@@ -22,7 +23,11 @@ class InMemoryStore implements KeyValue {
 
 export class NodePorts implements Ports {
   config: RelayConfig = {
+    ...(process.env['DEVICE_KEY_HASH'] ? { deviceKeyHash: process.env['DEVICE_KEY_HASH'] } : {}),
     devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key',
+    tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me',
+    ...(process.env['OWNER_PASS_HASH'] ? { ownerPassHash: process.env['OWNER_PASS_HASH'] } : {}),
+    allowedRedirectHosts: process.env['ALLOWED_REDIRECT_HOSTS'] ? process.env['ALLOWED_REDIRECT_HOSTS'].split(',') : ['localhost', '127.0.0.1'],
   };
   store: KeyValue = new InMemoryStore();
   public sessionManager = new SessionManager();
@@ -191,12 +196,21 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
         providedKey = authHeader.substring(7);
       }
 
-      const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey;
-
-      if (devKey && providedKey !== devKey) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
+      const deviceKeyHash = process.env['DEVICE_KEY_HASH'] || ports.config.deviceKeyHash;
+      if (deviceKeyHash) {
+        const providedHash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
+        if (providedHash !== deviceKeyHash) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } else {
+        const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey;
+        if (devKey && providedKey !== devKey) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
 
       handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {

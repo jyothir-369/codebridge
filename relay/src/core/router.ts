@@ -1,5 +1,8 @@
 import { Ports } from './ports.js';
 import { handleMcpRequest } from './mcp.js';
+import { handleDiscovery } from '../auth/discovery.js';
+import { handleOAuthRequest } from '../auth/oauth.js';
+import { guardRequest } from './guard.js';
 import {
   JsonRpcResponse,
   makeError,
@@ -12,6 +15,18 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
   const path = url.pathname;
   const method = request.method.toUpperCase();
 
+  // 1. Discovery endpoints
+  const discoveryRes = handleDiscovery(request, ports);
+  if (discoveryRes) {
+    return discoveryRes;
+  }
+
+  // 2. OAuth endpoints (/register, /authorize, /token)
+  const oauthRes = await handleOAuthRequest(request, ports);
+  if (oauthRes) {
+    return oauthRes;
+  }
+
   if (path === '/health') {
     if (method !== 'GET' && method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
@@ -23,6 +38,12 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
   }
 
   if (path === '/mcp') {
+    // 3. Guard check (authentication, rate limit)
+    const guardRes = await guardRequest(request, ports);
+    if (guardRes) {
+      return guardRes;
+    }
+
     if (method === 'GET') {
       return new Response('Method Not Allowed', {
         status: 405,
@@ -36,7 +57,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
         headers: {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, MCP-Protocol-Version, Mcp-Session-Id',
+          'Access-Control-Allow-Headers': 'Content-Type, MCP-Protocol-Version, Mcp-Session-Id, Authorization',
         },
       });
     }

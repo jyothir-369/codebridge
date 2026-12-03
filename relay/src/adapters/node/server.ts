@@ -236,8 +236,9 @@ export { NodePorts as StubPorts };
 
 if (process.argv[1] && process.argv[1].endsWith('server.ts')) {
   const port = process.env['PORT'] ? parseInt(process.env['PORT'], 10) : 8787;
+  const host = process.env['HOST_PUBLIC'] === '1' ? '0.0.0.0' : '127.0.0.1';
   const server = createServer();
-  server.listen(port, '127.0.0.1', () => {
-    console.log(`CodeBridge local relay listening on http://127.0.0.1:${port}`);
+  server.listen(port, host, () => {
+    console.log(`CodeBridge relay listening on http://${host}:${port}`);
   });
 }

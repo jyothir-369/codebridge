@@ -9,13 +9,30 @@ import { getEnabledProjects } from './workspace/projects.js';
 import { IndexStore } from './index/store.js';
 import { ControlPanelManager } from './ui/panel.js';
 import { copyContextPack } from './export/context-pack.js';
+import { lastWebSocketImpl } from './channel/websocket-client.js';
 
 let client: CodeBridgeClient | undefined;
 let statusBarManager: StatusBarManager | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
+  const log = vscode.window.createOutputChannel('CodeBridge');
+  context.subscriptions.push(log);
+  log.appendLine(`CodeBridge activating (VS Code ${vscode.version}, Node ${process.versions.node})`);
+  try {
+    activateInner(context, log);
+    log.appendLine('CodeBridge activated.');
+  } catch (err) {
+    const message = err instanceof Error ? err.stack ?? err.message : String(err);
+    log.appendLine(`Activation failed: ${message}`);
+    log.show(true);
+    void vscode.window.showErrorMessage('CodeBridge failed to start. See Output → CodeBridge for details.');
+    throw err;
+  }
+}
+
+function activateInner(context: vscode.ExtensionContext, log: vscode.OutputChannel) {
   const registry = new ToolRegistry();
-  client = new CodeBridgeClient(registry);
+  client = new CodeBridgeClient(registry, context.secrets);
   statusBarManager = new StatusBarManager(client);
 
   checkAndOfferGitExclude();
@@ -44,6 +61,17 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('codebridge.copyContextPack', async () => {
       await copyContextPack();
     }),
+    vscode.commands.registerCommand('codebridge.setDeviceKey', async () => {
+      const key = await vscode.window.showInputBox({
+        prompt: 'Enter CodeBridge Device Key',
+        password: true,
+        placeHolder: 'Device secret key',
+      });
+      if (key !== undefined) {
+        await context.secrets.store('codebridge.deviceKey', key);
+        vscode.window.showInformationMessage('CodeBridge: Device key stored securely in SecretStorage.');
+      }
+    }),
     {
       dispose: () => {
         statusBarManager?.dispose();
@@ -53,7 +81,10 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   // Initial connect on startup
+  const relayUrl = vscode.workspace.getConfiguration('codebridge').get<string>('relayUrl');
+  log.appendLine(`Connecting to relay at ${relayUrl ?? '(default)'}`);
   client.connect();
+  log.appendLine(`WebSocket implementation: ${lastWebSocketImpl ?? 'not created'}`);
 }
 
 export function deactivate() {

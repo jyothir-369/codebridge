@@ -23,9 +23,10 @@ class InMemoryStore implements KeyValue {
 
 export class NodePorts implements Ports {
   config: RelayConfig = {
+    devMode: process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? '1' : undefined,
     ...(process.env['DEVICE_KEY_HASH'] ? { deviceKeyHash: process.env['DEVICE_KEY_HASH'] } : {}),
-    devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key',
-    tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me',
+    ...(process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? { devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key', tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me' } : {}),
+    ...(process.env['TOKEN_SECRET'] ? { tokenSecret: process.env['TOKEN_SECRET'] } : {}),
     ...(process.env['OWNER_PASS_HASH'] ? { ownerPassHash: process.env['OWNER_PASS_HASH'] } : {}),
     allowedRedirectHosts: process.env['ALLOWED_REDIRECT_HOSTS'] ? process.env['ALLOWED_REDIRECT_HOSTS'].split(',') : ['localhost', '127.0.0.1'],
   };
@@ -55,7 +56,7 @@ export class NodePorts implements Ports {
   }
 
   randomId(prefix: string): string {
-    return prefix + Math.random().toString(16).substring(2, 10);
+    return prefix + crypto.randomUUID();
   }
 
   audit(entry: AuditEntry): void {
@@ -197,6 +198,12 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       }
 
       const deviceKeyHash = process.env['DEVICE_KEY_HASH'] || ports.config.deviceKeyHash;
+      const devMode = ports.config.devMode === '1' || ports.config.devMode === true || process.env['DEV_MODE'] === '1';
+      if (!deviceKeyHash && !devMode) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\nMissing DEVICE_KEY_HASH');
+        socket.destroy();
+        return;
+      }
       if (deviceKeyHash) {
         const providedHash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
         if (providedHash !== deviceKeyHash) {

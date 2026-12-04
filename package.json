@@ -1,5 +1,5 @@
 {
-  "name": "codebridge",
+  "name": "codebridge-monorepo",
   "version": "1.0.0",
   "description": "A self-built channel that lets web AI tools read, understand and remember a local codebase",
   "private": true,
@@ -9,8 +9,8 @@
     "extension"
   ],
   "scripts": {
-    "build": "npm run build --workspaces",
-    "test": "node --test --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
+    "build": "npm run build -w shared && npm run build -w relay -w extension",
+    "test": "node --test --test-force-exit --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
     "lint": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p relay/tsconfig.json && tsc --noEmit -p extension/tsconfig.json",
     "dev:relay": "tsx relay/src/adapters/node/server.ts",
     "secrets": "node relay/scripts/secrets.mjs"

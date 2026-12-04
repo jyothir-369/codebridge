@@ -9,7 +9,7 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const baseUrl = `${url.protocol}//${url.host}`;
-  const tokenSecret = ports.config.tokenSecret || 'default-token-secret-change-me';
+  const tokenSecret = ports.config.tokenSecret!;
 
   // 1. POST /register (RFC 7591)
   if (path === '/register' && method === 'POST') {
@@ -17,6 +17,7 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
       const body = await request.json() as { client_name?: string; redirect_uris?: string[] };
       const redirectUris = body.redirect_uris || [];
       const allowedHosts = ports.config.allowedRedirectHosts || [];
+      const devMode = ports.config.devMode === '1' || ports.config.devMode === true;
 
       for (const uriStr of redirectUris) {
         let uri: URL;
@@ -29,17 +30,26 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
           });
         }
 
-        if (uri.protocol !== 'https:' && uri.protocol !== 'http:') {
-          return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Must use https or http' }), {
-            status: 400,
-            headers: { 'Content-Type': 'application/json' },
-          });
+        if (devMode) {
+          if (uri.protocol !== 'https:' && uri.protocol !== 'http:') {
+            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Must use https or http' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+        } else {
+          if (uri.protocol !== 'https:') {
+            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Must use https in production' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
         }
 
         // If allowedRedirectHosts is configured, validate host
         if (allowedHosts.length > 0 && !allowedHosts.includes(uri.hostname)) {
-          // Also allow localhost for testing
-          if (uri.hostname !== 'localhost' && uri.hostname !== '127.0.0.1') {
+          // Also allow localhost for testing only if devMode
+          if (!devMode || (uri.hostname !== 'localhost' && uri.hostname !== '127.0.0.1')) {
             return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: `Host ${uri.hostname} not allowed` }), {
               status: 400,
               headers: { 'Content-Type': 'application/json' },
@@ -158,12 +168,18 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
         });
       }
 
+      const devMode = ports.config.devMode === '1' || ports.config.devMode === true;
       let valid = false;
       if (passHash) {
         valid = await verifyPassphrase(passphrase, passHash);
-      } else {
-        // Default dev fallback if no password hash is set
+      } else if (devMode) {
+        // Default dev fallback if no password hash is set and DEV_MODE=1
         valid = passphrase === 'admin' || passphrase === '';
+      } else {
+        return new Response('503 Not configured: missing OWNER_PASS_HASH', {
+          status: 503,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
       }
 
       if (!valid) {

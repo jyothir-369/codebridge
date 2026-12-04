@@ -13,9 +13,12 @@ export class CodeBridgeClient {
   private status: ConnectionStatus = 'offline';
   private statusListeners: Array<(status: ConnectionStatus) => void> = [];
   private isPaused = false;
+  private manuallyDisconnected = false;
+  private generation = 0;
   private sessionId: string | null = null;
+  private lastMessageTime = Date.now();
 
-  constructor(private registry: ToolRegistry) {}
+  constructor(private registry: ToolRegistry, private secretStorage?: vscode.SecretStorage) {}
 
   public getStatus(): ConnectionStatus {
     return this.status;
@@ -33,7 +36,7 @@ export class CodeBridgeClient {
     }
   }
 
-  public connect() {
+  public async connect() {
     if (this.isPaused) {
       this.setStatus('paused');
       return;
@@ -46,23 +49,41 @@ export class CodeBridgeClient {
       this.ws = null;
     }
 
+    this.manuallyDisconnected = false;
     this.setStatus('connecting');
+    const gen = ++this.generation;
+    const isCurrent = () => gen === this.generation;
 
     const config = vscode.workspace.getConfiguration('codebridge');
     const relayUrl = config.get<string>('relayUrl') || 'ws://127.0.0.1:8787/connect';
-    const deviceKey = config.get<string>('deviceKey') || 'dev-secret-key';
+
+    let deviceKey = config.get<string>('deviceKey') || '';
+    if (this.secretStorage) {
+      try {
+        const stored = await this.secretStorage.get('codebridge.deviceKey');
+        if (stored) {
+          deviceKey = stored;
+        }
+      } catch {}
+    }
+
+    if (!isCurrent()) return;
 
     try {
       this.ws = createWebSocketClient(relayUrl, deviceKey);
 
       this.ws.onOpen(() => {
+        if (!isCurrent()) return;
         this.reconnectAttempt = 0;
         this.setStatus('connected');
+        this.lastMessageTime = Date.now();
         this.sendHello();
         this.startHeartbeat();
       });
 
       this.ws.onMessage((raw: string) => {
+        if (!isCurrent()) return;
+        this.lastMessageTime = Date.now();
         const decoded = decodeFrame(raw);
         if (decoded.ok) {
           this.handleFrame(decoded.frame);
@@ -72,11 +93,14 @@ export class CodeBridgeClient {
       });
 
       this.ws.onClose(() => {
+        if (!isCurrent()) return;
         this.cleanupConnection();
         this.scheduleReconnect();
       });
 
-      this.ws.onError(() => {
+      this.ws.onError((err) => {
+        if (!isCurrent()) return;
+        console.error('CodeBridge connection error:', err);
         this.cleanupConnection();
         this.scheduleReconnect();
       });
@@ -88,6 +112,8 @@ export class CodeBridgeClient {
   }
 
   public disconnect() {
+    this.manuallyDisconnected = true;
+    this.generation++;
     this.cleanupConnection();
     this.setStatus('offline');
   }
@@ -100,7 +126,7 @@ export class CodeBridgeClient {
 
   public resume() {
     this.isPaused = false;
-    this.connect();
+    void this.connect();
   }
 
   private cleanupConnection() {
@@ -148,18 +174,28 @@ export class CodeBridgeClient {
 
   private startHeartbeat() {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.lastMessageTime = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws && this.status === 'connected') {
-        try {
-          const pingFrame: Frame = { type: 'ping', v: 1, t: Date.now() };
-          this.ws.send(encodeFrame(pingFrame));
-        } catch {}
+      if (!this.ws || this.status !== 'connected') return;
+
+      const now = Date.now();
+      if (now - this.lastMessageTime > 75000) {
+        console.warn('CodeBridge: No message/pong received for 75s, reconnecting...');
+        this.cleanupConnection();
+        this.scheduleReconnect();
+        return;
       }
+
+      try {
+        const pingText = JSON.stringify({ type: 'ping', v: 1 });
+        this.ws.send(pingText);
+      } catch {}
     }, 25000);
   }
 
   private scheduleReconnect() {
     if (this.isPaused || this.status === 'paused') return;
+    if (this.manuallyDisconnected) return;
     if (this.reconnectTimer) return;
 
     this.setStatus('offline');
@@ -173,7 +209,7 @@ export class CodeBridgeClient {
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      void this.connect();
     }, jitter);
   }
 
@@ -184,11 +220,10 @@ export class CodeBridgeClient {
         break;
       }
       case 'call': {
-        this.executeToolCall(frame);
+        void this.executeToolCall(frame);
         break;
       }
       case 'cancel': {
-        // Handle cancel if needed
         break;
       }
       case 'pong': {
@@ -207,10 +242,8 @@ export class CodeBridgeClient {
     if (!this.ws) return;
     try {
       const resultData = await this.registry.execute(call.tool, call.args, call.client);
-      // Check size for chunking (256KB inline max)
       const resJson = JSON.stringify(resultData);
       if (resJson.length > 262144) {
-        // Chunk result
         const chunkSize = 200000;
         const total = Math.ceil(resJson.length / chunkSize);
         for (let i = 1; i <= total; i++) {

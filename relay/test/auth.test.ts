@@ -3,13 +3,14 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import { handle } from '../src/core/router.js';
 import { NodePorts } from '../src/adapters/node/server.js';
-import { signToken, hashPassphrase, base64UrlEncode } from '../src/auth/tokens.js';
+import { signToken, hashPassphrase, verifyPassphrase, base64UrlEncode } from '../src/auth/tokens.js';
 
 test('Phase 7: Full OAuth flow and security rejection tests', async () => {
   const ports = new NodePorts();
   ports.config.tokenSecret = 'test-secret-123';
   ports.config.ownerPassHash = await hashPassphrase('secret123');
   ports.config.allowedRedirectHosts = ['localhost', '127.0.0.1', 'example.com'];
+  ports.config.devMode = '1';
 
   const baseUrl = 'http://127.0.0.1:8787';
 
@@ -182,4 +183,92 @@ test('Phase 7: Full OAuth flow and security rejection tests', async () => {
   assert.strictEqual(refreshRes.status, 200);
   const refreshJson = await refreshRes.json() as any;
   assert.ok(refreshJson.access_token);
+});
+
+test('Fail closed on missing secrets without DEV_MODE', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = undefined;
+  ports.config.ownerPassHash = undefined;
+  ports.config.deviceKeyHash = undefined;
+  ports.config.devMode = undefined;
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  // 1. Missing TOKEN_SECRET -> 503 on /mcp
+  const mcpReq = new Request(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  const mcpRes = await handle(mcpReq, ports);
+  assert.strictEqual(mcpRes.status, 503);
+
+  // 2. Missing OWNER_PASS_HASH -> 503 on POST /authorize (login with 'admin')
+  const loginReq = new Request(`${baseUrl}/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'action=login&passphrase=admin',
+  });
+  const loginRes = await handle(loginReq, ports);
+  assert.strictEqual(loginRes.status, 503);
+});
+
+test('Stage 1 Hardening: Redirect restrictions, 10k PBKDF2 hash, and crypto.randomUUID', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = 'test-secret-123';
+  ports.config.allowedRedirectHosts = ['claude.ai'];
+  ports.config.devMode = undefined; // Production mode
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  // 1. Production: http:// redirect rejected
+  const httpRegReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Test Client',
+      redirect_uris: ['http://claude.ai/callback'],
+    }),
+  });
+  const httpRegRes = await handle(httpRegReq, ports);
+  assert.strictEqual(httpRegRes.status, 400);
+
+  // 2. Production: https:// with allowed host accepted
+  const httpsRegReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Test Client',
+      redirect_uris: ['https://claude.ai/callback'],
+    }),
+  });
+  const httpsRegRes = await handle(httpsRegReq, ports);
+  assert.strictEqual(httpsRegRes.status, 201);
+
+  // 3. DevMode: http:// or localhost allowed
+  ports.config.devMode = '1';
+  const devRegReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Dev Client',
+      redirect_uris: ['http://localhost:3000/callback'],
+    }),
+  });
+  const devRegRes = await handle(devRegReq, ports);
+  assert.strictEqual(devRegRes.status, 201);
+
+  // 4. Passphrase hashing with 10,000 iterations
+  const pass = 'secret32charpassphrase1234567890ab';
+  const hashed = await hashPassphrase(pass, undefined, 10000);
+  assert.ok(hashed.includes(':10000:'));
+  const valid = await verifyPassphrase(pass, hashed);
+  assert.strictEqual(valid, true);
+  const invalid = await verifyPassphrase('wrongpass', hashed);
+  assert.strictEqual(invalid, false);
+
+  // 5. crypto.randomUUID IDs
+  const id = ports.randomId('client-');
+  assert.ok(id.startsWith('client-'));
+  assert.strictEqual(id.length, 7 + 36);
 });

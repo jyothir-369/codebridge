@@ -99,26 +99,38 @@ export async function verifyToken(
   }
 }
 
-export async function hashPassphrase(passphrase: string, saltStr?: string): Promise<string> {
+export async function hashPassphrase(passphrase: string, saltStr?: string, iterations = 10000): Promise<string> {
   const salt = saltStr ? Buffer.from(saltStr, 'hex') : crypto.randomBytes(16);
   const derivedKey = await new Promise<Buffer>((resolve, reject) => {
-    crypto.pbkdf2(passphrase, salt, 100000, 32, 'sha256', (err, derived) => {
+    crypto.pbkdf2(passphrase, salt, iterations, 32, 'sha256', (err, derived) => {
       if (err) reject(err);
       else resolve(derived);
     });
   });
-  return `${salt.toString('hex')}:${derivedKey.toString('hex')}`;
+  return `${salt.toString('hex')}:${iterations}:${derivedKey.toString('hex')}`;
 }
 
 export async function verifyPassphrase(passphrase: string, storedHash: string): Promise<boolean> {
   try {
-    const [saltHex, keyHex] = storedHash.split(':');
-    if (!saltHex || !keyHex) return false;
+    const parts = storedHash.split(':');
+    let saltHex: string, iterations: number, keyHex: string;
+    if (parts.length === 3) {
+      saltHex = parts[0]!;
+      iterations = parseInt(parts[1]!, 10);
+      keyHex = parts[2]!;
+    } else if (parts.length === 2) {
+      saltHex = parts[0]!;
+      iterations = 100000; // legacy default
+      keyHex = parts[1]!;
+    } else {
+      return false;
+    }
+    if (!saltHex || !keyHex || isNaN(iterations)) return false;
     const salt = Buffer.from(saltHex, 'hex');
     const expectedKey = Buffer.from(keyHex, 'hex');
 
     const derivedKey = await new Promise<Buffer>((resolve, reject) => {
-      crypto.pbkdf2(passphrase, salt, 100000, 32, 'sha256', (err, derived) => {
+      crypto.pbkdf2(passphrase, salt, iterations, 32, 'sha256', (err, derived) => {
         if (err) reject(err);
         else resolve(derived);
       });

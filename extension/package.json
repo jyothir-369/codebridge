@@ -10,7 +10,7 @@
   "activationEvents": [
     "onStartupFinished"
   ],
-  "main": "./dist/index.js",
+  "main": "./dist/extension.js",
   "scripts": {
     "build": "tsc",
     "watch": "tsc -w"
@@ -36,6 +36,14 @@
       {
         "command": "codebridge.copyContextPack",
         "title": "CodeBridge: Copy Context Pack (for Grok/Perplexity)"
+      },
+      {
+        "command": "codebridge.showMenu",
+        "title": "CodeBridge: Show Menu"
+      },
+      {
+        "command": "codebridge.setDeviceKey",
+        "title": "CodeBridge: Set Device Key"
       }
     ],
     "configuration": {
@@ -48,7 +56,6 @@
         },
         "codebridge.deviceKey": {
           "type": "string",
-          "default": "dev-secret-key",
           "description": "Device secret key for relay authentication"
         },
         "codebridge.projects": {
@@ -67,6 +74,6 @@
     "@types/vscode": "^1.85.0"
   },
   "dependencies": {
-    "@codebridge/shared": "file:../shared"
+    "@codebridge/shared": "*"
   }
 }

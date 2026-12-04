@@ -6,6 +6,8 @@ import { signToken } from '../src/auth/tokens.js';
 
 test('Phase 2 MCP Relay Tests', async (t) => {
   const ports = new StubPorts();
+  ports.config.devMode = '1';
+  ports.config.tokenSecret = 'default-token-secret-change-me';
   const baseUrl = 'http://127.0.0.1:8787';
 
   const token = await signToken(

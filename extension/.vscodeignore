@@ -1,0 +1,17 @@
+.vscode/**
+.vscode-test/**
+src/**
+test/**
+**/*.map
+**/*.bak
+tsconfig.json
+*.vsix
+.gitignore
+.env
+.env.*
+**/.env
+**/.env.*
+../.env
+../.env.*
+../**/.env
+../**/.env.*

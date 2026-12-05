@@ -25,12 +25,13 @@ test('Phase 2 MCP Relay Tests', async (t) => {
     'Authorization': `Bearer ${token}`,
   };
 
-  await t.test('GET /health returns 200 ok', async () => {
+  await t.test('GET /health returns 200 ok with online status', async () => {
     const req = new Request(`${baseUrl}/health`, { method: 'GET' });
     const res = await handle(req, ports);
     assert.strictEqual(res.status, 200);
     const body = await res.json() as any;
     assert.strictEqual(body.status, 'ok');
+    assert.strictEqual(typeof body.online, 'boolean');
   });
 
   await t.test('GET /mcp returns 405 Method Not Allowed', async () => {

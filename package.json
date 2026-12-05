@@ -13,7 +13,8 @@
     "test": "node --test --test-force-exit --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
     "lint": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p relay/tsconfig.json && tsc --noEmit -p extension/tsconfig.json",
     "dev:relay": "tsx relay/src/adapters/node/server.ts",
-    "secrets": "node relay/scripts/secrets.mjs"
+    "secrets": "node relay/scripts/secrets.mjs",
+    "check:relay": "node relay/scripts/check-relay.mjs"
   },
   "devDependencies": {
     "tsx": "^4.7.0",

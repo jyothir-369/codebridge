@@ -5,7 +5,7 @@ export async function guardRequest(request: Request, ports: Ports): Promise<Resp
   const url = new URL(request.url);
   const path = url.pathname;
   const baseUrl = `${url.protocol}//${url.host}`;
-  const tokenSecret = ports.config.tokenSecret || 'default-token-secret-change-me';
+  const tokenSecret = ports.config.tokenSecret || '';
 
   if (path === '/mcp') {
     const authHeader = request.headers.get('authorization') || '';

@@ -89,8 +89,10 @@ export async function verifyToken(
     }
 
     // Check audience if expected
-    if (expectedAud && typeof payload['aud'] === 'string' && payload['aud'] !== expectedAud) {
-      return null;
+    if (expectedAud) {
+      if (typeof payload['aud'] !== 'string' || payload['aud'] !== expectedAud) {
+        return null;
+      }
     }
 
     return payload;

@@ -13,22 +13,25 @@ declare global {
 
 export class DurableKeyValue implements KeyValue {
   constructor(private sql: SqlStorage) {}
+
   get(key: string): string | null {
-    try {
-      const stmt = this.sql.prepare('SELECT value FROM kv WHERE key = ?');
-      const row = stmt.bind(key).first() as { value: string } | null;
-      return row ? row.value : null;
-    } catch {
-      return null;
-    }
+    const row = this.sql.exec(
+      'SELECT value FROM kv WHERE key = ?',
+      key
+    ).toArray()[0] as { value: string } | undefined;
+    return row ? row.value : null;
   }
+
   set(key: string, value: string): void {
-    const stmt = this.sql.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)');
-    stmt.bind(key, value).run();
+    this.sql.exec(
+      'INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)',
+      key,
+      value
+    );
   }
+
   delete(key: string): void {
-    const stmt = this.sql.prepare('DELETE FROM kv WHERE key = ?');
-    stmt.bind(key).run();
+    this.sql.exec('DELETE FROM kv WHERE key = ?', key);
   }
 }
 
@@ -87,7 +90,10 @@ export class SessionObject extends DurableObject implements Ports {
 
   cachedTools(): ToolDef[] | null {
     try {
-      const row = this.ctx.storage.sql.prepare('SELECT value FROM kv WHERE key = ?').bind('cached_tools').first() as { value: string } | null;
+      const row = this.ctx.storage.sql.exec(
+        'SELECT value FROM kv WHERE key = ?',
+        'cached_tools'
+      ).toArray()[0] as { value: string } | undefined;
       if (row && row.value) {
         return JSON.parse(row.value) as ToolDef[];
       }
@@ -215,7 +221,11 @@ export class SessionObject extends DurableObject implements Ports {
         }
       } else if (frame.type === 'hello') {
         if (frame.tools && Array.isArray(frame.tools)) {
-          this.ctx.storage.sql.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').bind('cached_tools', JSON.stringify(frame.tools)).run();
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)',
+            'cached_tools',
+            JSON.stringify(frame.tools)
+          );
         }
         if (frame.clientInfo?.name) {
           this.clientName = frame.clientInfo.name;

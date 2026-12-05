@@ -133,7 +133,7 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       if (pathname === '/health') {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ status: 'ok', online: ports.isOnline() }));
+        res.end(JSON.stringify({ status: 'ok', time: ports.now(), online: ports.isOnline() }));
         return;
       }
 

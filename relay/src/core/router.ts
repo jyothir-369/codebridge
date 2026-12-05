@@ -40,7 +40,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
     if (method !== 'GET' && method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
     }
-    return new Response(JSON.stringify({ status: 'ok', time: ports.now() }), {
+    return new Response(JSON.stringify({ status: 'ok', time: ports.now(), online: ports.isOnline() }), {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });

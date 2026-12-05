@@ -30,31 +30,28 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
           });
         }
 
-        if (devMode) {
+        const isLoopback = uri.hostname === 'localhost' || uri.hostname === '127.0.0.1';
+        const isAllowedHost = allowedHosts.includes(uri.hostname);
+
+        if (isLoopback) {
           if (uri.protocol !== 'https:' && uri.protocol !== 'http:') {
-            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Must use https or http' }), {
+            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Loopback URI must use http or https' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+        } else if (isAllowedHost) {
+          if (uri.protocol !== 'https:') {
+            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Https only for ALLOWED_REDIRECT_HOSTS' }), {
               status: 400,
               headers: { 'Content-Type': 'application/json' },
             });
           }
         } else {
-          if (uri.protocol !== 'https:') {
-            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Must use https in production' }), {
-              status: 400,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
-        }
-
-        // If allowedRedirectHosts is configured, validate host
-        if (allowedHosts.length > 0 && !allowedHosts.includes(uri.hostname)) {
-          // Also allow localhost for testing only if devMode
-          if (!devMode || (uri.hostname !== 'localhost' && uri.hostname !== '127.0.0.1')) {
-            return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: `Host ${uri.hostname} not allowed` }), {
-              status: 400,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
+          return new Response(JSON.stringify({ error: 'invalid_redirect_uri', error_description: `Host ${uri.hostname} not allowed` }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
       }
 
@@ -156,12 +153,41 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
       const passphrase = formData.get('passphrase') || '';
       const passHash = ports.config.ownerPassHash;
 
-      // Rate limit check: 5 attempts per 15 min
+      // Rate limit: five failed attempts per 15-minute window.
+      // Versioned key safely bypasses legacy counters without deleting storage.
       const ip = request.headers.get('x-forwarded-for') || 'local';
-      const failKey = `login_fails:${ip}`;
-      const failCountStr = await ports.store.get(failKey);
-      const fails = failCountStr ? parseInt(failCountStr, 10) : 0;
-      if (fails >= 5) {
+      const failKey = `login_fails:v2:${ip}`;
+      const windowMs = 15 * 60 * 1000;
+      const now = ports.now();
+
+      const failStateRaw = await ports.store.get(failKey);
+      let failCount = 0;
+      let windowStart = now;
+
+      if (failStateRaw) {
+        try {
+          const parsed = JSON.parse(failStateRaw) as {
+            count?: number;
+            windowStart?: number;
+          };
+
+          if (
+            Number.isInteger(parsed.count) &&
+            parsed.count! >= 0 &&
+            typeof parsed.windowStart === 'number' &&
+            Number.isFinite(parsed.windowStart) &&
+            now - parsed.windowStart < windowMs &&
+            now >= parsed.windowStart
+          ) {
+            failCount = parsed.count!;
+            windowStart = parsed.windowStart;
+          }
+        } catch {
+          // Invalid or legacy state starts a fresh window.
+        }
+      }
+
+      if (failCount >= 5) {
         return new Response(renderLoginPage('Too many failed login attempts. Locked out for 15 minutes.'), {
           status: 429,
           headers: { 'Content-Type': 'text/html; charset=utf-8' },
@@ -183,7 +209,7 @@ export async function handleOAuthRequest(request: Request, ports: Ports): Promis
       }
 
       if (!valid) {
-        await ports.store.set(failKey, String(fails + 1));
+        await ports.store.set(failKey, JSON.stringify({ count: failCount + 1, windowStart }));
         return new Response(renderLoginPage('Invalid master passphrase.'), {
           status: 401,
           headers: { 'Content-Type': 'text/html; charset=utf-8' },

@@ -10,16 +10,12 @@ import { IndexStore } from './index/store.js';
 import { ControlPanelManager } from './ui/panel.js';
 import { copyContextPack } from './export/context-pack.js';
 import { lastWebSocketImpl } from './channel/websocket-client.js';
+import { registerPairingHandler } from './pairing.js';
 
 let client: CodeBridgeClient | undefined;
 let statusBarManager: StatusBarManager | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
-  // codebridge-autoconnect
-  setTimeout(() => {
-    Promise.resolve(vscode.commands.executeCommand('codebridge.connect'))
-      .catch((err: any) => console.error('CodeBridge auto-connect failed', err));
-  }, 1500);
   const log = vscode.window.createOutputChannel('CodeBridge');
   context.subscriptions.push(log);
   log.appendLine(`CodeBridge activating (VS Code ${vscode.version}, Node ${process.versions.node})`);
@@ -77,6 +73,7 @@ function activateInner(context: vscode.ExtensionContext, log: vscode.OutputChann
         vscode.window.showInformationMessage('CodeBridge: Device key stored securely in SecretStorage.');
       }
     }),
+    registerPairingHandler(context, () => client?.resume(), log),
     {
       dispose: () => {
         statusBarManager?.dispose();

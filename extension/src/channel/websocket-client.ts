@@ -14,12 +14,8 @@ export interface WebSocketClientAdapter {
 /** Which implementation the last created client used (logged for diagnostics). */
 export let lastWebSocketImpl: 'global' | 'builtin' | null = null;
 
-export function createWebSocketClient(url: string, deviceKey?: string): WebSocketClientAdapter {
-  let wsUrl = url;
-  if (deviceKey && !wsUrl.includes('deviceKey=')) {
-    const sep = wsUrl.includes('?') ? '&' : '?';
-    wsUrl = `${wsUrl}${sep}deviceKey=${encodeURIComponent(deviceKey)}`;
-  }
+export function createWebSocketClient(url: string): WebSocketClientAdapter {
+  const wsUrl = url;
 
   const GlobalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
   if (typeof GlobalWebSocket === 'function') {

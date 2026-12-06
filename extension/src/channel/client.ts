@@ -17,6 +17,7 @@ export class CodeBridgeClient {
   private generation = 0;
   private sessionId: string | null = null;
   private lastMessageTime = Date.now();
+  private pendingDeviceKey: string | undefined;
 
   constructor(private registry: ToolRegistry, private secretStorage?: vscode.SecretStorage) {}
 
@@ -69,14 +70,24 @@ export class CodeBridgeClient {
 
     if (!isCurrent()) return;
 
-    try {
-      this.ws = createWebSocketClient(relayUrl, deviceKey);
+    // Device key is sent in an auth frame after the WebSocket opens, not in the URL,
+    // so it never appears in relay/proxy logs.
+    this.pendingDeviceKey = deviceKey || undefined;
 
-      this.ws.onOpen(() => {
+    try {
+      const ws = createWebSocketClient(relayUrl);
+      this.ws = ws;
+
+      ws.onOpen(() => {
         if (!isCurrent()) return;
         this.reconnectAttempt = 0;
         this.setStatus('connected');
         this.lastMessageTime = Date.now();
+        // Send device key in an auth frame so it never appears in relay/proxy logs.
+        if (this.pendingDeviceKey) {
+          const authFrame: Frame = { type: 'auth', v: 1, deviceKey: this.pendingDeviceKey };
+          ws.send(encodeFrame(authFrame));
+        }
         this.sendHello();
         this.startHeartbeat();
       });

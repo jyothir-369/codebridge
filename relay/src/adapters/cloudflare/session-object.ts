@@ -195,6 +195,7 @@ export class SessionObject extends DurableObject implements Ports {
         v: 1,
         session: sessionId,
         heartbeatMs: 25000,
+        relayVersion: '1.0.0',
       }));
 
       return new Response(null, {

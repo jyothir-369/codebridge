@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { handle } from '../../core/router.js';
 import { Ports, ToolDef, AuditEntry, KeyValue, RelayConfig } from '../../core/ports.js';
 import { DEFAULT_TOOLS } from '../../core/mcp.js';
-import { CallFrame, ResultFrame, ErrorFrame } from '@codebridge/shared';
+import { CallFrame, ResultFrame, ErrorFrame, Frame } from '@codebridge/shared';
 import { SessionManager } from '../../core/session.js';
 import { handleWebSocketUpgrade } from './websocket.js';
 
@@ -223,12 +223,14 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {
         const sessionId = ports.randomId('s-');
         ports.sessionManager.handleConnect(conn, sessionId);
-        conn.send({
+        const welcomeFrame: Frame = {
           type: 'welcome',
           v: 1,
           session: sessionId,
           heartbeatMs: 25000,
-        });
+          relayVersion: '1.0.0',
+        };
+        conn.send(welcomeFrame);
       });
     } else {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');

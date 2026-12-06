@@ -1,8 +1,10 @@
 # Ignore all Markdown files
 *.md
 
-# Keep README
+# Keep README and the docs
 !README.md
+!extension/README.md
+!docs/*.md
 
 # Ignore demo HTML
 channel-workflow-demo.html
@@ -22,3 +24,11 @@ coverage/
 
 # Local CodeBridge data
 .codebridge/
+
+# Packaged extension
+*.vsix
+
+# Build / tool / log artifacts
+.wrangler/
+*.log
+*.bak

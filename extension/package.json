@@ -8,12 +8,15 @@
     "vscode": "^1.85.0"
   },
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onUri"
   ],
   "main": "./dist/extension.js",
   "scripts": {
     "build": "tsc",
-    "watch": "tsc -w"
+    "watch": "tsc -w",
+    "bundle": "node esbuild.mjs",
+    "package": "npm run bundle && vsce package --no-dependencies --skip-license --allow-missing-repository --out ../codebridge.vsix"
   },
   "contributes": {
     "commands": [
@@ -75,5 +78,9 @@
   },
   "dependencies": {
     "@codebridge/shared": "*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jyothir-369/codebridge.git"
   }
 }

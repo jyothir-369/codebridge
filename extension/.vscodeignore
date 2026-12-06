@@ -1,17 +1,5 @@
-.vscode/**
-.vscode-test/**
-src/**
-test/**
-**/*.map
-**/*.bak
-tsconfig.json
-*.vsix
-.gitignore
-.env
-.env.*
-**/.env
-**/.env.*
-../.env
-../.env.*
-../**/.env
-../**/.env.*
+# Ship only the single bundled file. Everything else is excluded.
+**
+!package.json
+!README.md
+!dist/extension.js

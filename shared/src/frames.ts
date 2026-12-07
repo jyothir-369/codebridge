@@ -20,6 +20,7 @@ export interface WelcomeFrame {
   v: number;
   session: string;
   heartbeatMs: number;
+  relayVersion?: string;
 }
 
 export interface CallFrame {
@@ -81,6 +82,12 @@ export interface ByeFrame {
   reason: string;
 }
 
+export interface AuthFrame {
+  type: 'auth';
+  v: number;
+  deviceKey: string;
+}
+
 export type Frame =
   | HelloFrame
   | WelcomeFrame
@@ -91,7 +98,8 @@ export type Frame =
   | CancelFrame
   | PingFrame
   | PongFrame
-  | ByeFrame;
+  | ByeFrame
+  | AuthFrame;
 
 const ERROR_CODES: ErrorCode[] = [
   'bad_frame',
@@ -224,9 +232,15 @@ export function decodeFrame(
     }
     case 'bye': {
       if (typeof obj['reason'] !== 'string') {
-        return { ok: false, code: 'bad_frame', message: 'Invalid bye frame fields' };
+        return { ok: false, code: 'bad_frame', message: 'Missing or invalid "reason"' };
       }
       return { ok: true, frame: parsed as ByeFrame };
+    }
+    case 'auth': {
+      if (typeof obj['deviceKey'] !== 'string') {
+        return { ok: false, code: 'bad_frame', message: 'Missing or invalid "deviceKey"' };
+      }
+      return { ok: true, frame: parsed as AuthFrame };
     }
     default:
       return { ok: false, code: 'bad_frame', message: `Unknown frame type: ${type}` };

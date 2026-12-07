@@ -30,6 +30,7 @@ export interface KeyValue {
 }
 
 export interface RelayConfig {
+  devMode?: boolean | string | undefined;
   devDeviceKey?: string;
   deviceKeyHash?: string;
   tokenSecret?: string;

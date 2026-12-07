@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { handle } from '../../core/router.js';
 import { Ports, ToolDef, AuditEntry, KeyValue, RelayConfig } from '../../core/ports.js';
 import { DEFAULT_TOOLS } from '../../core/mcp.js';
-import { CallFrame, ResultFrame, ErrorFrame } from '@codebridge/shared';
+import { CallFrame, ResultFrame, ErrorFrame, Frame } from '@codebridge/shared';
 import { SessionManager } from '../../core/session.js';
 import { handleWebSocketUpgrade } from './websocket.js';
 
@@ -23,9 +23,10 @@ class InMemoryStore implements KeyValue {
 
 export class NodePorts implements Ports {
   config: RelayConfig = {
+    devMode: process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? '1' : undefined,
     ...(process.env['DEVICE_KEY_HASH'] ? { deviceKeyHash: process.env['DEVICE_KEY_HASH'] } : {}),
-    devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key',
-    tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me',
+    ...(process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? { devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key', tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me' } : {}),
+    ...(process.env['TOKEN_SECRET'] ? { tokenSecret: process.env['TOKEN_SECRET'] } : {}),
     ...(process.env['OWNER_PASS_HASH'] ? { ownerPassHash: process.env['OWNER_PASS_HASH'] } : {}),
     allowedRedirectHosts: process.env['ALLOWED_REDIRECT_HOSTS'] ? process.env['ALLOWED_REDIRECT_HOSTS'].split(',') : ['localhost', '127.0.0.1'],
   };
@@ -55,7 +56,7 @@ export class NodePorts implements Ports {
   }
 
   randomId(prefix: string): string {
-    return prefix + Math.random().toString(16).substring(2, 10);
+    return prefix + crypto.randomUUID();
   }
 
   audit(entry: AuditEntry): void {
@@ -132,7 +133,7 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       if (pathname === '/health') {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ status: 'ok', online: ports.isOnline() }));
+        res.end(JSON.stringify({ status: 'ok', time: ports.now(), online: ports.isOnline() }));
         return;
       }
 
@@ -197,6 +198,12 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       }
 
       const deviceKeyHash = process.env['DEVICE_KEY_HASH'] || ports.config.deviceKeyHash;
+      const devMode = ports.config.devMode === '1' || ports.config.devMode === true || process.env['DEV_MODE'] === '1';
+      if (!deviceKeyHash && !devMode) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\nMissing DEVICE_KEY_HASH');
+        socket.destroy();
+        return;
+      }
       if (deviceKeyHash) {
         const providedHash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
         if (providedHash !== deviceKeyHash) {
@@ -216,12 +223,14 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {
         const sessionId = ports.randomId('s-');
         ports.sessionManager.handleConnect(conn, sessionId);
-        conn.send({
+        const welcomeFrame: Frame = {
           type: 'welcome',
           v: 1,
           session: sessionId,
           heartbeatMs: 25000,
-        });
+          relayVersion: '1.0.0',
+        };
+        conn.send(welcomeFrame);
       });
     } else {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');

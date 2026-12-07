@@ -7,6 +7,8 @@ import { handleWebSocketUpgrade } from '../src/adapters/node/websocket.js';
 
 test('WebSocket Server and Upgrade Tests', async (t) => {
   const ports = new StubPorts();
+  ports.config.devMode = '1';
+  ports.config.devDeviceKey = 'dev-secret-key';
   const server = createServer(ports, 0); // random port
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

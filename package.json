@@ -1,5 +1,5 @@
 {
-  "name": "codebridge",
+  "name": "codebridge-monorepo",
   "version": "1.0.0",
   "description": "A self-built channel that lets web AI tools read, understand and remember a local codebase",
   "private": true,
@@ -9,15 +9,24 @@
     "extension"
   ],
   "scripts": {
-    "build": "npm run build --workspaces",
-    "test": "node --test --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
+    "build": "npm run build -w shared && npm run build -w relay -w extension",
+    "test": "node --test --test-force-exit --import tsx shared/test/**/*.test.ts relay/test/**/*.test.ts extension/test/**/*.test.ts",
     "lint": "tsc --noEmit -p shared/tsconfig.json && tsc --noEmit -p relay/tsconfig.json && tsc --noEmit -p extension/tsconfig.json",
     "dev:relay": "tsx relay/src/adapters/node/server.ts",
-    "secrets": "node relay/scripts/secrets.mjs"
+    "secrets": "node relay/scripts/secrets.mjs",
+    "check:relay": "node relay/scripts/check-relay.mjs",
+    "setup": "node scripts/codebridge.mjs setup",
+    "start": "node scripts/codebridge.mjs start",
+    "doctor": "node scripts/codebridge.mjs doctor"
   },
   "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
     "tsx": "^4.7.0",
-    "typescript": "^5.3.3",
-    "@types/node": "^20.11.0"
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

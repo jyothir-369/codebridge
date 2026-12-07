@@ -15,6 +15,15 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
   const path = url.pathname;
   const method = request.method.toUpperCase();
 
+  const devMode = ports.config.devMode === '1' || ports.config.devMode === true;
+  const requiresTokenSecret = path === '/mcp' || path === '/authorize' || path === '/token' || path === '/register';
+  if (requiresTokenSecret && !ports.config.tokenSecret && !devMode) {
+    return new Response('503 Not configured: missing TOKEN_SECRET', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+
   // 1. Discovery endpoints
   const discoveryRes = handleDiscovery(request, ports);
   if (discoveryRes) {
@@ -31,7 +40,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
     if (method !== 'GET' && method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
     }
-    return new Response(JSON.stringify({ status: 'ok', time: ports.now() }), {
+    return new Response(JSON.stringify({ status: 'ok', time: ports.now(), online: ports.isOnline() }), {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });

@@ -8,9 +8,13 @@
   },
   "scripts": {
     "build": "tsc",
-    "dev": "tsx src/adapters/node/server.ts"
+    "dev": "tsx src/adapters/node/server.ts",
+    "check:relay": "node scripts/check-relay.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

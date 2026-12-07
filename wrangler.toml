@@ -1,6 +1,12 @@
 name = "codebridge"
 main = "relay/src/adapters/cloudflare/worker.ts"
-compatibility_date = "2024-03-20"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+ALLOWED_REDIRECT_HOSTS = "claude.ai,chatgpt.com"
 
 [durable_objects]
 bindings = [

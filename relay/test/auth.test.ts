@@ -3,13 +3,14 @@ import assert from 'node:assert';
 import crypto from 'node:crypto';
 import { handle } from '../src/core/router.js';
 import { NodePorts } from '../src/adapters/node/server.js';
-import { signToken, hashPassphrase, base64UrlEncode } from '../src/auth/tokens.js';
+import { signToken, hashPassphrase, verifyPassphrase, base64UrlEncode } from '../src/auth/tokens.js';
 
 test('Phase 7: Full OAuth flow and security rejection tests', async () => {
   const ports = new NodePorts();
   ports.config.tokenSecret = 'test-secret-123';
   ports.config.ownerPassHash = await hashPassphrase('secret123');
   ports.config.allowedRedirectHosts = ['localhost', '127.0.0.1', 'example.com'];
+  ports.config.devMode = '1';
 
   const baseUrl = 'http://127.0.0.1:8787';
 
@@ -182,4 +183,213 @@ test('Phase 7: Full OAuth flow and security rejection tests', async () => {
   assert.strictEqual(refreshRes.status, 200);
   const refreshJson = await refreshRes.json() as any;
   assert.ok(refreshJson.access_token);
+});
+
+test('Login lockout expires after 15 minutes', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = 'test-secret-123';
+  ports.config.ownerPassHash = await hashPassphrase('secret123');
+  ports.config.devMode = undefined;
+
+  let currentTime = 1_800_000_000_000;
+  ports.now = () => currentTime;
+
+  const login = (passphrase: string) => handle(
+    new Request('http://127.0.0.1:8787/authorize', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'x-forwarded-for': '192.0.2.55',
+      },
+      body: new URLSearchParams({
+        action: 'login',
+        passphrase,
+      }).toString(),
+    }),
+    ports,
+  );
+
+  // Five incorrect attempts are accepted as failures.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const response = await login('wrong-password');
+    assert.strictEqual(response.status, 401);
+  }
+
+  // The next attempt is blocked.
+  const blocked = await login('secret123');
+  assert.strictEqual(blocked.status, 429);
+
+  // After the 15-minute window, the correct password works.
+  currentTime += 15 * 60 * 1000;
+
+  const recovered = await login('secret123');
+  assert.strictEqual(recovered.status, 302);
+  assert.ok(recovered.headers.get('set-cookie')?.includes('codebridge_session='));
+
+  // Successful login clears the counter.
+  const nextFailure = await login('wrong-password');
+  assert.strictEqual(nextFailure.status, 401);
+});
+test('Fail closed on missing secrets without DEV_MODE', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = undefined;
+  ports.config.ownerPassHash = undefined;
+  ports.config.deviceKeyHash = undefined;
+  ports.config.devMode = undefined;
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  // 1. Missing TOKEN_SECRET -> 503 on /mcp
+  const mcpReq = new Request(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  const mcpRes = await handle(mcpReq, ports);
+  assert.strictEqual(mcpRes.status, 503);
+
+  // 2. Missing OWNER_PASS_HASH -> 503 on POST /authorize (login with 'admin')
+  const loginReq = new Request(`${baseUrl}/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'action=login&passphrase=admin',
+  });
+  const loginRes = await handle(loginReq, ports);
+  assert.strictEqual(loginRes.status, 503);
+});
+
+test('Redirect restrictions: loopback always allowed, https only for ALLOWED_REDIRECT_HOSTS, reject others', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = 'test-secret-123';
+  ports.config.allowedRedirectHosts = ['claude.ai'];
+  ports.config.devMode = undefined; // Production mode
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  // 1. Loopback http://localhost and http://127.0.0.1 always allowed (even in production)
+  const loopbackReq1 = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Loopback Client 1',
+      redirect_uris: ['http://localhost:3000/callback'],
+    }),
+  });
+  const loopbackRes1 = await handle(loopbackReq1, ports);
+  assert.strictEqual(loopbackRes1.status, 201);
+
+  const loopbackReq2 = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Loopback Client 2',
+      redirect_uris: ['http://127.0.0.1:8080/callback'],
+    }),
+  });
+  const loopbackRes2 = await handle(loopbackReq2, ports);
+  assert.strictEqual(loopbackRes2.status, 201);
+
+  // 2. ALLOWED_REDIRECT_HOSTS requires https: (http://claude.ai rejected)
+  const httpAllowedReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Bad Protocol Client',
+      redirect_uris: ['http://claude.ai/callback'],
+    }),
+  });
+  const httpAllowedRes = await handle(httpAllowedReq, ports);
+  assert.strictEqual(httpAllowedRes.status, 400);
+
+  // 3. ALLOWED_REDIRECT_HOSTS with https: accepted
+  const httpsAllowedReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Good Protocol Client',
+      redirect_uris: ['https://claude.ai/callback'],
+    }),
+  });
+  const httpsAllowedRes = await handle(httpsAllowedReq, ports);
+  assert.strictEqual(httpsAllowedRes.status, 201);
+
+  // 4. Everything else rejected (e.g. evil.com)
+  const evilReq = new Request(`${baseUrl}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Evil Client',
+      redirect_uris: ['https://evil.com/callback'],
+    }),
+  });
+  const evilRes = await handle(evilReq, ports);
+  assert.strictEqual(evilRes.status, 400);
+
+  // Passphrase hashing with 10,000 iterations
+  const pass = 'secret32charpassphrase1234567890ab';
+  const hashed = await hashPassphrase(pass, undefined, 10000);
+  assert.ok(hashed.includes(':10000:'));
+  const valid = await verifyPassphrase(pass, hashed);
+  assert.strictEqual(valid, true);
+  const invalid = await verifyPassphrase('wrongpass', hashed);
+  assert.strictEqual(invalid, false);
+
+  // crypto.randomUUID IDs
+  const id = ports.randomId('client-');
+  assert.ok(id.startsWith('client-'));
+  assert.strictEqual(id.length, 7 + 36);
+});
+
+test('Redirect strict checks: reject localhost.evil.com, 127.0.0.1.evil.com, claude.ai.evil.com, http://claude.ai', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = 'test-secret-123';
+  ports.config.allowedRedirectHosts = ['claude.ai'];
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  const badUris = [
+    'http://localhost.evil.com/cb',
+    'http://127.0.0.1.evil.com/cb',
+    'https://claude.ai.evil.com/cb',
+    'http://claude.ai/cb',
+  ];
+
+  for (const uri of badUris) {
+    const req = new Request(`${baseUrl}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Malicious Client',
+        redirect_uris: [uri],
+      }),
+    });
+    const res = await handle(req, ports);
+    assert.strictEqual(res.status, 400, `Expected 400 for redirect_uri: ${uri}`);
+  }
+});
+
+test('Storage errors fail closed', async () => {
+  const ports = new NodePorts();
+  ports.config.tokenSecret = 'test-secret-123';
+  ports.config.ownerPassHash = await hashPassphrase('secret123');
+
+  // Override store.get to throw an error (simulating database failure)
+  ports.store = {
+    get: () => { throw new Error('Storage failure'); },
+    set: () => {},
+    delete: () => {},
+  };
+
+  const baseUrl = 'http://127.0.0.1:8787';
+
+  // Login attempt when store.get fails should throw / fail closed
+  const loginPostReq = new Request(`${baseUrl}/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'action=login&passphrase=secret123',
+  });
+
+  await assert.rejects(async () => {
+    await handle(loginPostReq, ports);
+  }, /Storage failure/);
 });

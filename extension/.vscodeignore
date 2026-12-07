@@ -1,0 +1,5 @@
+# Ship only the single bundled file. Everything else is excluded.
+**
+!package.json
+!README.md
+!dist/extension.js

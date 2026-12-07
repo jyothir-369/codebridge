@@ -5,31 +5,38 @@ import { CallFrame, ResultFrame, ErrorFrame } from '@codebridge/shared';
 import { handle } from '../../core/router.js';
 import crypto from 'node:crypto';
 
+declare global {
+  class WebSocketRequestResponsePair {
+    constructor(request: string, response: string);
+  }
+}
+
 export class DurableKeyValue implements KeyValue {
   constructor(private sql: SqlStorage) {}
+
   get(key: string): string | null {
-    try {
-      const stmt = this.sql.prepare('SELECT value FROM kv WHERE key = ?');
-      const row = stmt.bind(key).first() as { value: string } | null;
-      return row ? row.value : null;
-    } catch {
-      return null;
-    }
+    const row = this.sql.exec(
+      'SELECT value FROM kv WHERE key = ?',
+      key
+    ).toArray()[0] as { value: string } | undefined;
+    return row ? row.value : null;
   }
+
   set(key: string, value: string): void {
-    const stmt = this.sql.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)');
-    stmt.bind(key, value).run();
+    this.sql.exec(
+      'INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)',
+      key,
+      value
+    );
   }
+
   delete(key: string): void {
-    const stmt = this.sql.prepare('DELETE FROM kv WHERE key = ?');
-    stmt.bind(key).run();
+    this.sql.exec('DELETE FROM kv WHERE key = ?', key);
   }
 }
 
 export class SessionObject extends DurableObject implements Ports {
   config: RelayConfig = {
-    devDeviceKey: 'dev-secret-key',
-    tokenSecret: 'default-token-secret-change-me',
     allowedRedirectHosts: ['localhost', '127.0.0.1'],
   };
   store: KeyValue;
@@ -43,6 +50,22 @@ export class SessionObject extends DurableObject implements Ports {
     `);
     this.store = new DurableKeyValue(ctx.storage.sql);
 
+    try {
+      if (typeof WebSocketRequestResponsePair !== 'undefined' && typeof (ctx as any).setWebSocketAutoResponse === 'function') {
+        (ctx as any).setWebSocketAutoResponse(
+          new WebSocketRequestResponsePair(
+            JSON.stringify({ type: 'ping', v: 1 }),
+            JSON.stringify({ type: 'pong', v: 1 })
+          )
+        );
+      }
+    } catch {}
+
+    if (env['DEV_MODE'] === '1' || env['DEV_MODE'] === 'true') {
+      this.config.devMode = '1';
+      this.config.devDeviceKey = (env['DEV_DEVICE_KEY'] as string) || 'dev-secret-key';
+      this.config.tokenSecret = (env['TOKEN_SECRET'] as string) || 'default-token-secret-change-me';
+    }
     if (env['DEVICE_KEY_HASH'] && typeof env['DEVICE_KEY_HASH'] === 'string') {
       this.config.deviceKeyHash = env['DEVICE_KEY_HASH'];
     }
@@ -56,7 +79,7 @@ export class SessionObject extends DurableObject implements Ports {
       this.config.ownerPassHash = env['OWNER_PASS_HASH'];
     }
     if (env['ALLOWED_REDIRECT_HOSTS'] && typeof env['ALLOWED_REDIRECT_HOSTS'] === 'string') {
-      this.config.allowedRedirectHosts = env['ALLOWED_REDIRECT_HOSTS'].split(',');
+      this.config.allowedRedirectHosts = (env['ALLOWED_REDIRECT_HOSTS'] as string).split(',');
     }
   }
 
@@ -67,7 +90,10 @@ export class SessionObject extends DurableObject implements Ports {
 
   cachedTools(): ToolDef[] | null {
     try {
-      const row = this.ctx.storage.sql.prepare('SELECT value FROM kv WHERE key = ?').bind('cached_tools').first() as { value: string } | null;
+      const row = this.ctx.storage.sql.exec(
+        'SELECT value FROM kv WHERE key = ?',
+        'cached_tools'
+      ).toArray()[0] as { value: string } | undefined;
       if (row && row.value) {
         return JSON.parse(row.value) as ToolDef[];
       }
@@ -80,7 +106,7 @@ export class SessionObject extends DurableObject implements Ports {
   }
 
   randomId(prefix: string): string {
-    return prefix + Math.random().toString(16).substring(2, 10);
+    return prefix + crypto.randomUUID();
   }
 
   audit(entry: AuditEntry): void {
@@ -142,6 +168,9 @@ export class SessionObject extends DurableObject implements Ports {
 
       const providedKey = url.searchParams.get('deviceKey') || request.headers.get('Authorization')?.replace('Bearer ', '');
       const deviceKeyHash = this.config.deviceKeyHash;
+      if (!deviceKeyHash && !this.config.devMode) {
+        return new Response('503 Not configured: missing DEVICE_KEY_HASH', { status: 503 });
+      }
       if (deviceKeyHash) {
         const hash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
         if (hash !== deviceKeyHash) {
@@ -166,6 +195,7 @@ export class SessionObject extends DurableObject implements Ports {
         v: 1,
         session: sessionId,
         heartbeatMs: 25000,
+        relayVersion: '1.0.0',
       }));
 
       return new Response(null, {
@@ -192,7 +222,11 @@ export class SessionObject extends DurableObject implements Ports {
         }
       } else if (frame.type === 'hello') {
         if (frame.tools && Array.isArray(frame.tools)) {
-          this.ctx.storage.sql.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').bind('cached_tools', JSON.stringify(frame.tools)).run();
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)',
+            'cached_tools',
+            JSON.stringify(frame.tools)
+          );
         }
         if (frame.clientInfo?.name) {
           this.clientName = frame.clientInfo.name;

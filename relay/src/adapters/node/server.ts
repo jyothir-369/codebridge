@@ -199,38 +199,48 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
 
       const deviceKeyHash = process.env['DEVICE_KEY_HASH'] || ports.config.deviceKeyHash;
       const devMode = ports.config.devMode === '1' || ports.config.devMode === true || process.env['DEV_MODE'] === '1';
-      if (!deviceKeyHash && !devMode) {
+      if (!deviceKeyHash && !devMode && !ports.config.devDeviceKey) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\nMissing DEVICE_KEY_HASH');
         socket.destroy();
         return;
       }
-      if (deviceKeyHash) {
-        const providedHash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
-        if (providedHash !== deviceKeyHash) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-      } else {
-        const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey;
-        if (devKey && providedKey !== devKey) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
+
+      let preAuthenticated = false;
+      if (providedKey) {
+        if (deviceKeyHash) {
+          const providedHash = crypto.createHash('sha256').update(providedKey).digest('hex');
+          if (providedHash === deviceKeyHash) {
+            preAuthenticated = true;
+          } else {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        } else {
+          const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey || 'dev-secret-key';
+          if (providedKey === devKey) {
+            preAuthenticated = true;
+          } else {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
         }
       }
 
       handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {
         const sessionId = ports.randomId('s-');
-        ports.sessionManager.handleConnect(conn, sessionId);
-        const welcomeFrame: Frame = {
-          type: 'welcome',
-          v: 1,
-          session: sessionId,
-          heartbeatMs: 25000,
-          relayVersion: '1.0.0',
-        };
-        conn.send(welcomeFrame);
+        ports.sessionManager.handleConnect(conn, sessionId, ports.config, preAuthenticated);
+        if (preAuthenticated) {
+          const welcomeFrame: Frame = {
+            type: 'welcome',
+            v: 1,
+            session: sessionId,
+            heartbeatMs: 25000,
+            relayVersion: '1.0.0',
+          };
+          conn.send(welcomeFrame);
+        }
       });
     } else {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');

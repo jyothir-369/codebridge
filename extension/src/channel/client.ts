@@ -14,6 +14,7 @@ export class CodeBridgeClient {
   private statusListeners: Array<(status: ConnectionStatus) => void> = [];
   private isPaused = false;
   private manuallyDisconnected = false;
+  private userDisconnected = false;
   private generation = 0;
   private sessionId: string | null = null;
   private lastMessageTime = Date.now();
@@ -122,7 +123,18 @@ export class CodeBridgeClient {
     }
   }
 
-  public disconnect() {
+  /**
+   * Called when this VS Code window gains focus. The relay keeps one active window (newest wins),
+   * so the window you are working in takes over unless you paused or disconnected it yourself.
+   */
+  public claim() {
+    if (this.isPaused || this.userDisconnected) return;
+    if (this.status === 'connected' || this.status === 'connecting') return;
+    void this.connect();
+  }
+
+  public disconnect(byUser = false) {
+    this.userDisconnected = byUser;
     this.manuallyDisconnected = true;
     this.generation++;
     this.cleanupConnection();
@@ -137,6 +149,7 @@ export class CodeBridgeClient {
 
   public resume() {
     this.isPaused = false;
+    this.userDisconnected = false;
     void this.connect();
   }
 

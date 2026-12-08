@@ -44,7 +44,7 @@ function activateInner(context: vscode.ExtensionContext, log: vscode.OutputChann
       vscode.window.showInformationMessage('CodeBridge connecting...');
     }),
     vscode.commands.registerCommand('codebridge.disconnect', () => {
-      client?.disconnect();
+      client?.disconnect(true);
       vscode.window.showInformationMessage('CodeBridge disconnected.');
     }),
     vscode.commands.registerCommand('codebridge.killSwitch', () => {
@@ -74,6 +74,10 @@ function activateInner(context: vscode.ExtensionContext, log: vscode.OutputChann
       }
     }),
     registerPairingHandler(context, () => client?.resume(), log),
+    // The window you are working in becomes the active one (the relay serves one window at a time).
+    vscode.window.onDidChangeWindowState(state => {
+      if (state.focused) client?.claim();
+    }),
     {
       dispose: () => {
         statusBarManager?.dispose();

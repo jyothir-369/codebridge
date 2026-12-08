@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-// CodeBridge one-command setup.   Usage:  node scripts/codebridge.mjs <setup|start|doctor> [flags]
+// CodeBridge one-command setup.   Usage:  node scripts/codebridge.mjs <setup|start|doctor|fix> [flags]
 //   setup   build, package and install the extension, create secrets, deploy or prepare the relay, pair
 //   start   local mode only: run the relay (and a Cloudflare quick tunnel if cloudflared is installed)
 //   doctor  check every link and say what to fix
+//   fix     reinstall the extension into your everyday VS Code and wait until it is online (run from ANY folder)
 // Flags: --local | --cloudflare   choose the relay mode (setup)
+//        --deploy                (fix) also redeploy the Cloudflare relay
+//        --repair                (fix) re-pair the extension with the relay
 //        --rotate                 create new secrets (revokes the old device key and passphrase)
 //        --dry-run                do everything except deploy to Cloudflare / open editor links
 // Zero dependencies: only Node built-ins.
@@ -304,9 +307,82 @@ async function doctor() {
   process.exit(bad === 0 ? 0 : 1);
 }
 
-const commands = { setup, start, doctor };
+const SETTINGS_DIR = { code: 'Code', cursor: 'Cursor', codium: 'VSCodium', windsurf: 'Windsurf' };
+function userSettingsPath(cmd) {
+  const dir = SETTINGS_DIR[cmd];
+  if (win) return path.join(process.env.APPDATA ?? '', dir, 'User', 'settings.json');
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', dir, 'User', 'settings.json');
+  return path.join(os.homedir(), '.config', dir, 'User', 'settings.json');
+}
+function readText(file) { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fix() {
+  say('CodeBridge fix: make the extension start with VS Code, for every project');
+  const cfg = loadConfig();
+  if (!cfg) fail(`No setup found on this computer. Run once:\n  node "${path.join(ROOT, 'scripts', 'codebridge.mjs')}" setup --cloudflare`);
+  const editors = findEditors();
+  if (editors.length === 0) {
+    fail('The "code" command was not found. Open VS Code, press Ctrl+Shift+P, run "Shell Command: Install \'code\' command in PATH", open a NEW terminal, then run this again.');
+  }
+
+  buildAndPackage();
+
+  if (flag('--deploy') && cfg.mode === 'cloudflare') {
+    step('Redeploying the relay');
+    const dep = run('npx', ['--yes', 'wrangler', 'deploy'], { capture: true });
+    say(dep.out);
+    if (dep.status !== 0) fail('wrangler deploy failed. Run "npx wrangler login" and try again.');
+    ok('relay updated');
+  }
+
+  installExtension(editors);
+
+  step('Checking the extension is installed for every project');
+  let repair = flag('--repair');
+  const expected = cfg.relayUrl ?? `${(cfg.publicUrl ?? LOCAL_URL).replace(/^http/, 'ws')}/connect`;
+  for (const e of editors) {
+    const list = run(e.cmd, ['--list-extensions'], { capture: true });
+    check2(list.out.toLowerCase().includes(EXT_ID), `${e.name}: CodeBridge is installed (it loads in every window, whatever folder is open)`, `${e.name}: install did not stick`);
+    const settings = readText(userSettingsPath(e.cmd));
+    const m = settings.match(/"codebridge\.relayUrl"\s*:\s*"([^"]*)"/);
+    if (!m) { warn(`${e.name}: no relay address saved yet, will pair`); repair = true; }
+    else if (m[1] !== expected) { warn(`${e.name}: relay address is ${m[1]}, expected ${expected}, will pair`); repair = true; }
+    else ok(`${e.name}: relay address is correct`);
+  }
+
+  const wsSettings = readText(path.join(process.cwd(), '.vscode', 'settings.json'));
+  if (/"codebridge\.(relayUrl|deviceKey|projects)"/.test(wsSettings)) {
+    warn(`This folder's .vscode/settings.json overrides CodeBridge settings (${process.cwd()}).`);
+    warn('Delete the "codebridge.*" lines there, otherwise this project will not use the paired relay.');
+  }
+
+  if (repair) pair(editors, expected, cfg.deviceKey);
+
+  say('\n-> In VS Code now: press Ctrl+Shift+P, run "Developer: Reload Window".');
+  say('   Waiting up to 2 minutes for the extension to come online...');
+  const base = cfg.mode === 'cloudflare' ? cfg.publicUrl : LOCAL_URL;
+  const until = Date.now() + 120000;
+  while (Date.now() < until) {
+    try {
+      const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(6000) });
+      if ((await res.json()).online === true) {
+        say('\n==================== ONLINE ====================');
+        say('The extension is connected. It now starts by itself every time VS Code opens.');
+        say('One window is active at a time: the one you are working in (click into a window to switch).');
+        return;
+      }
+    } catch {}
+    await sleep(3000);
+  }
+  warn('Still offline. In VS Code open View > Output > "CodeBridge" and send me the last lines.');
+  process.exit(1);
+}
+function check2(pass, good, bad) { if (pass) ok(good); else warn(bad); }
+
+const commands = { setup, start, doctor, fix };
 if (!commands[command] || flag('--help')) {
-  say('Usage: node scripts/codebridge.mjs <setup|start|doctor> [--local|--cloudflare] [--rotate]');
+  say('Usage: node scripts/codebridge.mjs <setup|start|doctor|fix> [--local|--cloudflare] [--rotate]');
   process.exit(command ? 1 : 0);
 }
 await commands[command]();

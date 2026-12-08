@@ -1,5 +1,6 @@
 import { CallFrame, ChunkFrame, ErrorFrame, HelloFrame, ResultFrame, Frame, TOOL_RESPONSE_MAX } from '@codebridge/shared';
 import { WebSocketConnection } from '../adapters/node/websocket.js';
+import crypto from 'node:crypto';
 
 interface PendingCall {
   resolve: (frame: ResultFrame | ErrorFrame) => void;
@@ -26,22 +27,99 @@ export class SessionManager {
     return this.cachedToolsList;
   }
 
-  public handleConnect(conn: WebSocketConnection, sessionId: string) {
-    if (this.activeConn) {
-      try {
-        this.activeConn.send({ type: 'bye', v: 1, reason: 'replaced by new connection' });
-        this.activeConn.close('replaced');
-      } catch {}
+  public handleConnect(conn: WebSocketConnection, sessionId: string, config: any = {}, preAuthenticated = true) {
+    let authenticated = preAuthenticated;
+    let authTimeout: NodeJS.Timeout | null = null;
+
+    if (authenticated) {
+      if (this.activeConn) {
+        try {
+          this.activeConn.send({ type: 'bye', v: 1, reason: 'replaced by new connection' });
+          this.activeConn.close('replaced');
+        } catch {}
+      }
+      this.activeConn = conn;
+      this.activeSessionId = sessionId;
+    } else {
+      authTimeout = setTimeout(() => {
+        if (!authenticated) {
+          try {
+            conn.send({ type: 'error', v: 1, id: 'auth-timeout', code: 'not_allowed', message: 'Authentication timeout' });
+            conn.close('auth_timeout');
+          } catch {}
+        }
+      }, 5000);
     }
 
-    this.activeConn = conn;
-    this.activeSessionId = sessionId;
-
     conn.onMessage((frame: Frame) => {
+      if (!authenticated) {
+        if (frame.type === 'auth') {
+          const providedKey = frame.deviceKey;
+          const deviceKeyHash = config.deviceKeyHash;
+          const devMode = config.devMode === '1' || config.devMode === true;
+          let isValid = false;
+
+          if (deviceKeyHash) {
+            const hash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
+            if (hash === deviceKeyHash) {
+              isValid = true;
+            }
+          } else if (devMode || config.devDeviceKey) {
+            const devKey = config.devDeviceKey || 'dev-secret-key';
+            if (providedKey === devKey) {
+              isValid = true;
+            }
+          } else {
+            isValid = true;
+          }
+
+          if (isValid) {
+            authenticated = true;
+            if (authTimeout) {
+              clearTimeout(authTimeout);
+              authTimeout = null;
+            }
+            if (this.activeConn && this.activeConn !== conn) {
+              try {
+                this.activeConn.send({ type: 'bye', v: 1, reason: 'replaced by new connection' });
+                this.activeConn.close('replaced');
+              } catch {}
+            }
+            this.activeConn = conn;
+            this.activeSessionId = sessionId;
+
+            const welcomeFrame: Frame = {
+              type: 'welcome',
+              v: 1,
+              session: sessionId,
+              heartbeatMs: 25000,
+              relayVersion: '1.0.0',
+            };
+            conn.send(welcomeFrame);
+            return;
+          } else {
+            if (authTimeout) clearTimeout(authTimeout);
+            try {
+              conn.send({ type: 'error', v: 1, id: 'auth-fail', code: 'not_allowed', message: 'Unauthorized device key' });
+              conn.close('unauthorized');
+            } catch {}
+            return;
+          }
+        } else {
+          if (authTimeout) clearTimeout(authTimeout);
+          try {
+            conn.send({ type: 'error', v: 1, id: 'auth-required', code: 'not_allowed', message: 'Authentication required before any operations' });
+            conn.close('auth_required');
+          } catch {}
+          return;
+        }
+      }
+
       this.handleIncomingFrame(frame);
     });
 
     conn.onClose(() => {
+      if (authTimeout) clearTimeout(authTimeout);
       if (this.activeConn === conn) {
         this.activeConn = null;
         this.activeSessionId = null;

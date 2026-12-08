@@ -17,7 +17,8 @@
     "check:relay": "node relay/scripts/check-relay.mjs",
     "setup": "node scripts/codebridge.mjs setup",
     "start": "node scripts/codebridge.mjs start",
-    "doctor": "node scripts/codebridge.mjs doctor"
+    "doctor": "node scripts/codebridge.mjs doctor",
+    "fix": "node scripts/codebridge.mjs fix"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

@@ -115,7 +115,7 @@ export class SessionObject extends DurableObject implements Ports {
 
   async forward(call: CallFrame): Promise<ResultFrame | ErrorFrame> {
     const sockets = this.ctx.getWebSockets();
-    const socket = sockets[0];
+    const socket = sockets[sockets.length - 1]; // newest connection
     if (!socket) {
       return {
         type: 'error',
@@ -156,6 +156,40 @@ export class SessionObject extends DurableObject implements Ports {
     });
   }
 
+  private wsAuthStates = new Map<WebSocket, { authenticated: boolean; timer: any; sessionId: string }>();
+
+  private initWebSocketAuth(serverWs: WebSocket, sessionId: string, preAuthenticated: boolean) {
+    let authTimeout: any = null;
+    if (!preAuthenticated) {
+      authTimeout = setTimeout(() => {
+        const state = this.wsAuthStates.get(serverWs);
+        if (state && !state.authenticated) {
+          try {
+            serverWs.send(JSON.stringify({ type: 'error', v: 1, id: 'auth-timeout', code: 'not_allowed', message: 'Authentication timeout' }));
+            serverWs.close(4001, 'auth_timeout');
+          } catch {}
+          this.wsAuthStates.delete(serverWs);
+        }
+      }, 5000);
+    } else {
+      try {
+        serverWs.send(JSON.stringify({
+          type: 'welcome',
+          v: 1,
+          session: sessionId,
+          heartbeatMs: 25000,
+          relayVersion: '1.0.0',
+        }));
+      } catch {}
+    }
+
+    this.wsAuthStates.set(serverWs, {
+      authenticated: preAuthenticated,
+      timer: authTimeout,
+      sessionId,
+    });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -168,18 +202,25 @@ export class SessionObject extends DurableObject implements Ports {
 
       const providedKey = url.searchParams.get('deviceKey') || request.headers.get('Authorization')?.replace('Bearer ', '');
       const deviceKeyHash = this.config.deviceKeyHash;
-      if (!deviceKeyHash && !this.config.devMode) {
+      const devMode = this.config.devMode === '1' || this.config.devMode === true;
+      if (!deviceKeyHash && !devMode && !this.config.devDeviceKey) {
         return new Response('503 Not configured: missing DEVICE_KEY_HASH', { status: 503 });
       }
-      if (deviceKeyHash) {
-        const hash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
-        if (hash !== deviceKeyHash) {
-          return new Response('Unauthorized', { status: 401 });
-        }
-      } else {
-        const devKey = this.config.devDeviceKey;
-        if (devKey && providedKey !== devKey) {
-          return new Response('Unauthorized', { status: 401 });
+
+      let preAuthenticated = false;
+      if (providedKey) {
+        if (deviceKeyHash) {
+          const hash = crypto.createHash('sha256').update(providedKey).digest('hex');
+          if (hash !== deviceKeyHash) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          preAuthenticated = true;
+        } else {
+          const devKey = this.config.devDeviceKey || 'dev-secret-key';
+          if (providedKey !== devKey) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          preAuthenticated = true;
         }
       }
 
@@ -187,16 +228,18 @@ export class SessionObject extends DurableObject implements Ports {
       const client = pair[0];
       const server = pair[1];
 
+      if (preAuthenticated) {
+        for (const old of this.ctx.getWebSockets()) {
+          try {
+            old.send(JSON.stringify({ type: 'bye', v: 1, reason: 'replaced by new connection' }));
+            old.close(1000, 'replaced');
+          } catch {}
+        }
+      }
       this.ctx.acceptWebSocket(server);
 
       const sessionId = this.randomId('s-');
-      server.send(JSON.stringify({
-        type: 'welcome',
-        v: 1,
-        session: sessionId,
-        heartbeatMs: 25000,
-        relayVersion: '1.0.0',
-      }));
+      this.initWebSocketAuth(server, sessionId, preAuthenticated);
 
       return new Response(null, {
         status: 101,
@@ -208,9 +251,65 @@ export class SessionObject extends DurableObject implements Ports {
     return await handle(request, this);
   }
 
-  async webSocketMessage(_ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
       const text = typeof message === 'string' ? message : new TextDecoder().decode(message);
+      const authState = this.wsAuthStates.get(ws);
+
+      if (authState && !authState.authenticated) {
+        try {
+          const frame = JSON.parse(text);
+          if (frame.type === 'auth') {
+            const providedKey = frame.deviceKey;
+            const deviceKeyHash = this.config.deviceKeyHash;
+            const devMode = this.config.devMode === '1' || this.config.devMode === true;
+            let isValid = false;
+
+            if (deviceKeyHash) {
+              const hash = crypto.createHash('sha256').update(providedKey || '').digest('hex');
+              if (hash === deviceKeyHash) isValid = true;
+            } else if (devMode || this.config.devDeviceKey) {
+              const devKey = this.config.devDeviceKey || 'dev-secret-key';
+              if (providedKey === devKey) isValid = true;
+            } else {
+              isValid = true;
+            }
+
+            if (isValid) {
+              authState.authenticated = true;
+              if (authState.timer) {
+                clearTimeout(authState.timer);
+                authState.timer = null;
+              }
+              for (const old of this.ctx.getWebSockets()) {
+                if (old !== ws) {
+                  try {
+                    old.send(JSON.stringify({ type: 'bye', v: 1, reason: 'replaced by new connection' }));
+                    old.close(1000, 'replaced');
+                  } catch {}
+                }
+              }
+              ws.send(JSON.stringify({
+                type: 'welcome',
+                v: 1,
+                session: authState.sessionId,
+                heartbeatMs: 25000,
+                relayVersion: '1.0.0',
+              }));
+              return;
+            }
+          }
+        } catch {}
+
+        if (authState.timer) clearTimeout(authState.timer);
+        try {
+          ws.send(JSON.stringify({ type: 'error', v: 1, id: 'auth-fail', code: 'not_allowed', message: 'Unauthorized or missing auth frame' }));
+          ws.close(4001, 'unauthorized');
+        } catch {}
+        this.wsAuthStates.delete(ws);
+        return;
+      }
+
       const frame = JSON.parse(text);
 
       if (frame.type === 'result' || frame.type === 'error') {
@@ -237,7 +336,14 @@ export class SessionObject extends DurableObject implements Ports {
     }
   }
 
-  async webSocketClose(_ws: WebSocket, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
+  async webSocketClose(ws: WebSocket, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
+    const authState = this.wsAuthStates.get(ws);
+    if (authState && authState.timer) {
+      clearTimeout(authState.timer);
+    }
+    this.wsAuthStates.delete(ws);
+
+    if (_reason === 'replaced') return; // an older window was swapped out; calls to the new one are unaffected
     for (const [id, pending] of this.pendingCalls.entries()) {
       clearTimeout(pending.timer);
       pending.resolve({

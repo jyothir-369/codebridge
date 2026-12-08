@@ -153,4 +153,66 @@ test('SessionManager Tests', async (t) => {
       assert.strictEqual(res.data, 'hello world');
     }
   });
+
+  await t.test('Unauthenticated second connection does not replace active session until auth succeeds', async () => {
+    const manager = new SessionManager();
+    const sock1 = new MockSocket() as unknown as Socket;
+    let msgCb1: any;
+    const conn1: WebSocketConnection = {
+      socket: sock1,
+      send() {},
+      close() { sock1.destroy(); },
+      onMessage(cb) { msgCb1 = cb; },
+      onClose() {},
+    };
+
+    // Connect conn1 pre-authenticated
+    manager.handleConnect(conn1, 'sess-1', {}, true);
+    assert.strictEqual(manager.isOnline(), true);
+
+    // Now connect conn2 with preAuthenticated = false (pending auth)
+    const sock2 = new MockSocket() as unknown as Socket;
+    let msgCb2: any;
+    const conn2: WebSocketConnection = {
+      socket: sock2,
+      send() {},
+      close() { sock2.destroy(); },
+      onMessage(cb) { msgCb2 = cb; },
+      onClose() {},
+    };
+
+    manager.handleConnect(conn2, 'sess-2', { devDeviceKey: 'secret' }, false);
+
+    // conn1 should still be active and online, conn2 should NOT have replaced conn1 yet
+    assert.strictEqual(manager.isOnline(), true);
+    assert.strictEqual(sock1.destroyed, false);
+
+    // Send invalid auth on conn2
+    msgCb2({ type: 'auth', v: 1, deviceKey: 'wrong' });
+    // conn2 should be destroyed / closed, but conn1 remains intact and online
+    assert.strictEqual(sock2.destroyed, true);
+    assert.strictEqual(sock1.destroyed, false);
+    assert.strictEqual(manager.isOnline(), true);
+
+    // Now connect conn3 with pending auth
+    const sock3 = new MockSocket() as unknown as Socket;
+    let msgCb3: any;
+    const conn3: WebSocketConnection = {
+      socket: sock3,
+      send() {},
+      close() { sock3.destroy(); },
+      onMessage(cb) { msgCb3 = cb; },
+      onClose() {},
+    };
+
+    manager.handleConnect(conn3, 'sess-3', { devDeviceKey: 'secret' }, false);
+    assert.strictEqual(sock1.destroyed, false);
+
+    // Send valid auth on conn3
+    msgCb3({ type: 'auth', v: 1, deviceKey: 'secret' });
+    // Now conn3 should replace conn1, causing conn1 to be closed and conn3 to be active
+    assert.strictEqual(sock1.destroyed, true);
+    assert.strictEqual(sock3.destroyed, false);
+    assert.strictEqual(manager.isOnline(), true);
+  });
 });

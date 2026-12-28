@@ -143,3 +143,15 @@ export function stripCommentsAndStrings(text: string, lang: 'ts' | 'python' | 'g
     })
     .join('');
 }
+
+export function stripCommentsOnly(text: string, lang: 'ts' | 'python' | 'generic'): string {
+  const tokens = tokenize(text, lang);
+  return tokens
+    .map(t => {
+      if (t.type === 'comment') {
+        return t.value.replace(/[^\n]/g, ' ');
+      }
+      return t.value;
+    })
+    .join('');
+}

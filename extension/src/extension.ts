@@ -7,6 +7,7 @@ import { StatusBarManager } from './ui/status-bar.js';
 import { saveSnapshot } from './memory/snapshot.js';
 import { getEnabledProjects } from './workspace/projects.js';
 import { IndexStore } from './index/store.js';
+import { Indexer } from './index/indexer.js';
 import { ControlPanelManager } from './ui/panel.js';
 import { copyContextPack } from './export/context-pack.js';
 import { lastWebSocketImpl } from './channel/websocket-client.js';
@@ -94,6 +95,10 @@ function activateInner(context: vscode.ExtensionContext, log: vscode.OutputChann
 }
 
 export function deactivate() {
+  try {
+    Indexer.disposeAll();
+  } catch {}
+
   try {
     const projects = getEnabledProjects();
     for (const proj of projects) {

@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
+import { TOOL_RESPONSE_MAX } from '@codebridge/shared';
 import { getEnabledProjects, ProjectInfo } from '../workspace/projects.js';
 import { readProjectFile } from '../workspace/reader.js';
 import { searchCode } from '../workspace/search.js';
@@ -7,14 +9,32 @@ import { getGitHistory } from '../workspace/git.js';
 import { getDiagnostics } from '../workspace/diagnostics.js';
 import { readPage, decodeCursor } from '../context/paging.js';
 import { enforceBudget } from '../context/budget.js';
+import { prepareTaskContext } from '../context/task-prep.js';
 import { logAudit } from '../workspace/audit.js';
 import { Indexer } from '../index/indexer.js';
 import { buildRepoMap } from '../map/repo-map.js';
 import { findSymbol } from '../index/symbol-finder.js';
-import { loadMemoryNotes, appendMemoryNote, searchMemoryNotes, getLatestBrief, compactMemory } from '../memory/memory.js';
-import { changesSince, loadSnapshot } from '../memory/snapshot.js';
+import { buildDependencyGraph } from '../index/dependency-graph.js';
+import { loadMemoryNotes, appendMemoryNote, searchMemoryNotes, getLatestBrief, compactMemory, getMemoryCorruptionWarnings } from '../memory/memory.js';
+import { changesSince, loadSnapshot, saveSnapshot, createCheckpoint } from '../memory/snapshot.js';
 import { generateProgressReport } from '../memory/milestones.js';
 import { savePlan } from '../memory/planner.js';
+import { runWorkflow, loadExecutionRuns } from '../execution/engine.js';
+import {
+  requiresApproval,
+  isDeniedByDefault,
+  createApprovalRequest,
+  createApprovalRequestWithId,
+  checkApprovalStatus,
+  loadPendingApprovals,
+  resolveApprovalRequest,
+  loadAuditLogs,
+  logAuditEntry,
+  logAuditEntryPersistent,
+  redactedInText,
+  getAuditCorruptionWarnings,
+} from './approval.js';
+import { validateToolResult } from './quality.js';
 
 export interface ToolDefinition {
   name: string;
@@ -32,6 +52,278 @@ export interface ToolDefinition {
   handler: (args: Record<string, unknown>, client?: string) => Promise<unknown> | unknown;
 }
 
+function sanitizeObject(val: unknown, ancestors = new Set<unknown>()): unknown {
+  if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+    return undefined;
+  }
+  if (typeof val === 'bigint') {
+    return val.toString();
+  }
+  if (val === null || typeof val !== 'object') {
+    return val;
+  }
+  if (ancestors.has(val)) {
+    return '[Circular]';
+  }
+
+  // Safely invoke toJSON before serialization if present
+  try {
+    if (typeof (val as any).toJSON === 'function') {
+      const jsonRes = (val as any).toJSON();
+      if (jsonRes !== val) {
+        ancestors.add(val);
+        try {
+          return sanitizeObject(jsonRes, ancestors);
+        } finally {
+          ancestors.delete(val);
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+    return '[Non-serializable Object]';
+  }
+
+  ancestors.add(val);
+  try {
+    if (Array.isArray(val)) {
+      return val.map((item, index) => {
+        try {
+          return sanitizeObject(item, ancestors);
+        } catch (err) {
+          if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+            throw err;
+          }
+          return '[Non-serializable Element]';
+        }
+      });
+    }
+
+    const result: Record<string, unknown> = {};
+    const keys = [...Object.keys(val), ...Object.getOwnPropertySymbols(val)];
+    for (const k of keys) {
+      const keyStr = String(k);
+      try {
+        const v = (val as any)[keyStr];
+        const sanitized = sanitizeObject(v, ancestors);
+        if (sanitized !== undefined) {
+          result[keyStr] = sanitized;
+        }
+      } catch (err) {
+        if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+          throw err;
+        }
+        result[keyStr] = '[Non-serializable Property]';
+      }
+    }
+    return result;
+  } finally {
+    ancestors.delete(val);
+  }
+}
+
+export function makeBoundedFallback(
+  rawStr: string,
+  maxBytesOverride?: number,
+  onBranchHit?: (branch: 'while-loop' | 'tiny-fallback' | 'final-fallback' | 'minimal-fallback') => void
+): { content: Array<{ type: string; text: string; truncated: boolean }> } {
+  const effectiveMax = maxBytesOverride !== undefined && typeof maxBytesOverride === 'number' && Number.isFinite(maxBytesOverride) && maxBytesOverride > 0 ? maxBytesOverride : TOOL_RESPONSE_MAX;
+
+  let budget = effectiveMax - 256;
+  while (budget > 64) {
+    const budgeted = enforceBudget(rawStr, undefined, budget);
+    const candidate = {
+      content: [{ type: 'text', text: budgeted.text, truncated: true }]
+    };
+    try {
+      const json = JSON.stringify(candidate);
+      if (Buffer.byteLength(json, 'utf8') <= effectiveMax) {
+        onBranchHit?.('while-loop');
+        return candidate;
+      }
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+        throw err;
+      }
+    }
+    budget = Math.floor(budget * 0.8);
+  }
+  const tinyBudget = enforceBudget(rawStr, undefined, Math.min(256, effectiveMax));
+  const tinyCandidate = {
+    content: [{ type: 'text', text: tinyBudget.text, truncated: true }]
+  };
+  try {
+    const json = JSON.stringify(tinyCandidate);
+    if (Buffer.byteLength(json, 'utf8') <= effectiveMax) {
+      onBranchHit?.('tiny-fallback');
+      return tinyCandidate;
+    }
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+  }
+
+  // Final terminal fallback with explicit serialized byte length verification
+  const finalCandidate = {
+    content: [{ type: 'text', text: '[Result too large]', truncated: true }]
+  };
+  try {
+    const json = JSON.stringify(finalCandidate);
+    if (Buffer.byteLength(json, 'utf8') <= effectiveMax) {
+      onBranchHit?.('final-fallback');
+      return finalCandidate;
+    }
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+  }
+
+  // Absolute minimal safe fallback guaranteed to be within limit, explicitly serialized and verified
+  const minimalCandidate = {
+    content: [{ type: 'text', text: '', truncated: true }]
+  };
+  try {
+    const json = JSON.stringify(minimalCandidate);
+    if (Buffer.byteLength(json, 'utf8') <= effectiveMax) {
+      onBranchHit?.('minimal-fallback');
+      return minimalCandidate;
+    }
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+  }
+
+  // Impossible-budget contract: effectiveMax is smaller than minimum valid MCP envelope size (~53 bytes). Throw explicit RangeError.
+  throw new RangeError(`Impossible budget: effectiveMax (${effectiveMax}) is too small to satisfy minimum MCP response envelope size.`);
+}
+
+export function enforceResultBudget(result: unknown): unknown {
+  if (result === undefined || result === null || typeof result === 'function' || typeof result === 'symbol') {
+    let textVal = '';
+    try {
+      textVal = typeof result === 'function' ? result.toString() : String(result);
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+        throw err;
+      }
+      textVal = '[Non-stringifiable value]';
+    }
+    result = { content: [{ type: 'text', text: textVal }] };
+  }
+
+  let safeObj: any;
+  try {
+    safeObj = sanitizeObject(result);
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+    let str = '[Non-serializable result]';
+    try {
+      str = String(result);
+    } catch (strErr) {
+      if (strErr instanceof ReferenceError || strErr instanceof SyntaxError || strErr instanceof RangeError) {
+        throw strErr;
+      }
+      str = '[Hostile or Non-stringifiable Object]';
+    }
+    return makeBoundedFallback(str);
+  }
+
+  if (safeObj === undefined) {
+    let textVal = '[Undefined result]';
+    try {
+      textVal = String(result);
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+        throw err;
+      }
+    }
+    safeObj = { content: [{ type: 'text', text: textVal }] };
+  }
+
+  try {
+    const initialJson = JSON.stringify(safeObj);
+    if (Buffer.byteLength(initialJson, 'utf8') <= TOOL_RESPONSE_MAX) {
+      return safeObj;
+    }
+  } catch (err) {
+    if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+      throw err;
+    }
+  }
+
+  if (typeof safeObj === 'object' && safeObj !== null && 'content' in safeObj && Array.isArray(safeObj.content)) {
+    const r = safeObj;
+    const content = r.content as Array<unknown>;
+
+    const minimalMeta = r.metadata && typeof r.metadata === 'object' ? { summary: '[Metadata truncated due to size limit]' } : undefined;
+
+    const availableForContent = Math.max(1024, TOOL_RESPONSE_MAX - 512);
+    const perItemBudget = Math.floor(availableForContent / Math.max(1, content.length));
+
+    const newContent = content.map(item => {
+      if (item && typeof item === 'object' && 'type' in item && (item as Record<string, unknown>)['type'] === 'text' && 'text' in item && typeof (item as Record<string, unknown>)['text'] === 'string') {
+        const textVal = (item as Record<string, unknown>)['text'] as string;
+        const budgeted = enforceBudget(textVal, undefined, perItemBudget);
+        return {
+          ...(item as object),
+          text: budgeted.text,
+          truncated: true,
+        };
+      }
+      return item;
+    });
+
+    const modified: Record<string, unknown> = {
+      ...r,
+      content: newContent
+    };
+    if (minimalMeta) {
+      modified['metadata'] = minimalMeta;
+    } else {
+      delete modified['metadata'];
+    }
+
+    try {
+      const modJson = JSON.stringify(modified);
+      if (Buffer.byteLength(modJson, 'utf8') <= TOOL_RESPONSE_MAX) {
+        return modified;
+      }
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+        throw err;
+      }
+    }
+  }
+
+  const rawStr = (() => {
+    try {
+      return JSON.stringify(safeObj, null, 2);
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof SyntaxError || err instanceof RangeError) {
+        throw err;
+      }
+      let safeRaw = '[Non-stringifiable Object]';
+      try {
+        safeRaw = String(safeObj);
+      } catch (strErr) {
+        if (strErr instanceof ReferenceError || strErr instanceof SyntaxError || strErr instanceof RangeError) {
+          throw strErr;
+        }
+      }
+      return safeRaw;
+    }
+  })();
+
+  return makeBoundedFallback(rawStr);
+}
+
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
   private indexers = new Map<string, Indexer>();
@@ -41,12 +333,12 @@ export class ToolRegistry {
   }
 
   private getIndexerForProject(proj: ProjectInfo): Indexer {
-    let indexer = this.indexers.get(proj.id);
+    const resolvedRoot = path.resolve(proj.rootPath);
+    let indexer = this.indexers.get(proj.id) || this.indexers.get(resolvedRoot);
     if (!indexer) {
-      indexer = new Indexer(proj.rootPath);
-      // Kick off index build asynchronously
-      indexer.buildFullIndex().catch(() => {});
+      indexer = Indexer.getOrCreate(resolvedRoot);
       this.indexers.set(proj.id, indexer);
+      this.indexers.set(resolvedRoot, indexer);
     }
     return indexer;
   }
@@ -59,7 +351,8 @@ export class ToolRegistry {
     if (!projectIdentifier) {
       return projects[0]!;
     }
-    const found = projects.find(p => p.id === projectIdentifier || p.name === projectIdentifier);
+    const resolvedTarget = path.resolve(projectIdentifier);
+    const found = projects.find(p => p.id === projectIdentifier || p.name === projectIdentifier || path.resolve(p.rootPath) === resolvedTarget);
     if (!found) {
       throw new Error(`not_found: Project ${projectIdentifier} not found or not enabled`);
     }
@@ -366,8 +659,7 @@ export class ToolRegistry {
         const subpath = typeof args['path'] === 'string' ? args['path'] : undefined;
 
         const indexer = this.getIndexerForProject(proj);
-        // Ensure index is built/loaded
-        await indexer.buildFullIndex();
+        await indexer.ensureReady();
 
         const mapText = buildRepoMap(proj.rootPath, indexer.getStore(), { depth, path: subpath });
         const budgeted = enforceBudget(mapText);
@@ -409,7 +701,7 @@ export class ToolRegistry {
         const references = Boolean(args['references']);
 
         const indexer = this.getIndexerForProject(proj);
-        await indexer.buildFullIndex();
+        await indexer.ensureReady();
 
         const symbols = findSymbol(proj.rootPath, indexer.getStore(), { name, kind, references });
         const jsonStr = JSON.stringify({ symbols, count: symbols.length }, null, 2);
@@ -430,9 +722,119 @@ export class ToolRegistry {
     });
 
     this.register({
+      name: 'dependency_graph',
+      title: 'Dependency Graph',
+      description: 'Get project dependency graph, resolved imports, circular cycles, and core hubs with optional pagination and adjacency offsets',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          limit: { type: 'number', description: 'Max nodes to return per page' },
+          offset: { type: 'number', description: 'Pagination offset' },
+          importsOffset: { type: 'number', description: 'Adjacency offset for imports' },
+          resolvedImportsOffset: { type: 'number', description: 'Adjacency offset for resolvedImports' },
+          dependentsOffset: { type: 'number', description: 'Adjacency offset for dependents' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const limit = typeof args['limit'] === 'number' ? args['limit'] : undefined;
+        const offset = typeof args['offset'] === 'number' ? args['offset'] : undefined;
+        const importsOffset = typeof args['importsOffset'] === 'number' ? args['importsOffset'] : undefined;
+        const resolvedImportsOffset = typeof args['resolvedImportsOffset'] === 'number' ? args['resolvedImportsOffset'] : undefined;
+        const dependentsOffset = typeof args['dependentsOffset'] === 'number' ? args['dependentsOffset'] : undefined;
+        const proj = this.resolveProject(projectArg);
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.ensureReady();
+
+        const graph = buildDependencyGraph(proj.rootPath, indexer.getStore(), {
+          limit,
+          offset,
+          importsOffset,
+          resolvedImportsOffset,
+          dependentsOffset,
+        });
+        const jsonStr = JSON.stringify(graph, null, 2);
+        const budgeted = enforceBudget(jsonStr);
+
+        logAudit(proj.rootPath, {
+          time: new Date().toISOString(),
+          tool: 'dependency_graph',
+          argsSummary: JSON.stringify({ limit, offset, importsOffset, resolvedImportsOffset, dependentsOffset }),
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'prepare_task_context',
+      title: 'Prepare Task Context',
+      description: 'Prepare focused, budgeted task context identifying relevant files, symbols, prior decisions, and dependencies for a given development task',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          task: { type: 'string', description: 'Development task description or objective' },
+          maxBytes: { type: 'number', description: 'Optional maximum bytes budget' },
+          options: {
+            type: 'object',
+            description: 'Optional context-shaping configuration; participates in the context fingerprint and cache key',
+            properties: {
+              maxRelevantFiles: { type: 'number', description: 'Maximum relevant files to return' },
+              maxRelevantSymbols: { type: 'number', description: 'Maximum relevant symbols to return' },
+              includeSnippets: { type: 'boolean', description: 'Include source snippets for relevant files' },
+              snippetLines: { type: 'number', description: 'Maximum lines in each source snippet' },
+              repoMapDepth: { type: 'number', description: 'Repository map depth used for architecture summary' },
+            },
+          },
+        },
+        required: ['task'],
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const task = String(args['task'] || '');
+        const maxBytes = typeof args['maxBytes'] === 'number' ? args['maxBytes'] : undefined;
+        const options = args['options'] && typeof args['options'] === 'object' && !Array.isArray(args['options'])
+          ? args['options'] as Parameters<typeof prepareTaskContext>[4]
+          : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.ensureReady();
+        const store = indexer.getStore();
+
+        const contextPkg = prepareTaskContext(rootPath, store, task, maxBytes, options);
+        const finalJson = JSON.stringify(contextPkg, null, 2);
+        const finalBudgeted = enforceBudget(finalJson, undefined, maxBytes);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'prepare_task_context',
+          argsSummary: JSON.stringify({ task, maxBytes, options }),
+          bytesReturned: Buffer.byteLength(finalBudgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: finalBudgeted.text }],
+        };
+      },
+    });
+
+    // Genuine task-context preparation tool: resume_context
+    this.register({
       name: 'resume_context',
       title: 'Resume Context',
-      description: 'Call first in a new conversation to load prior memory notes, brief, changed files since last session, and open questions',
+      description: 'Call first in a new conversation to load prior memory notes, brief, changed files since last session, open questions, pending approvals, diagnostics, and repository architecture',
       inputSchema: {
         type: 'object',
         properties: {
@@ -446,8 +848,9 @@ export class ToolRegistry {
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
-        await indexer.buildFullIndex();
-        const currentFiles = indexer.getStore().getAll();
+        await indexer.ensureReady();
+        const store = indexer.getStore();
+        const currentFiles = store.getAll();
 
         const notes = loadMemoryNotes(rootPath);
         const brief = getLatestBrief(notes);
@@ -455,18 +858,37 @@ export class ToolRegistry {
         const searchedNotes = searchMemoryNotes(notes, undefined, undefined, currentFiles);
         const openQuestions = searchedNotes.filter(n => n.kind === 'question');
         const nonBriefNotes = searchedNotes.filter(n => n.kind !== 'brief');
+        const pendingApprovals = loadPendingApprovals(rootPath).filter(r => r.status === 'pending');
+        const diags = getDiagnostics(rootPath);
+        const repoMap = buildRepoMap(rootPath, store, { depth: 2 });
+        const metadata = store.getMetadata();
+        const auditLogs = loadAuditLogs(rootPath);
 
-        const payload = JSON.stringify(
-          {
-            brief,
-            last_session: loadSnapshot(rootPath)?.at || null,
-            notes: nonBriefNotes,
-            changed_since: changes,
-            open_questions: openQuestions,
+        const taskContext = {
+          sessionResumedAt: new Date().toISOString(),
+          project: {
+            name: proj.name,
+            rootPath: rootPath,
+            fileCount: Object.keys(currentFiles).length,
+            indexMetadata: metadata,
           },
-          null,
-          2
-        );
+          memory: {
+            brief,
+            decisions: nonBriefNotes.filter(n => n.kind === 'decision'),
+            openQuestions,
+            notes: nonBriefNotes,
+          },
+          gitChangesSinceLastSession: changes,
+          pendingApprovals,
+          diagnostics: diags.slice(0, 20),
+          repositoryMapSummary: repoMap.split('\n').slice(0, 40).join('\n'),
+          corruptionWarnings: {
+            memory: getMemoryCorruptionWarnings(rootPath),
+            audit: getAuditCorruptionWarnings(rootPath),
+          },
+        };
+
+        const payload = JSON.stringify(taskContext, null, 2);
         const budgeted = enforceBudget(payload);
 
         logAudit(rootPath, {
@@ -504,12 +926,11 @@ export class ToolRegistry {
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
-        await indexer.buildFullIndex();
+        await indexer.ensureReady();
         const currentFiles = indexer.getStore().getAll();
 
         const topic = String(args['topic'] || '');
         const noteText = String(args['note'] || '');
-        const filesArg = Array.isArray(args['files']) ? args['files'].map(String) : undefined;
         const kindArg = (['note', 'decision', 'question', 'brief'].includes(String(args['kind'])) ? args['kind'] : 'note') as any;
 
         const appendInput: {
@@ -569,7 +990,7 @@ export class ToolRegistry {
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
-        await indexer.buildFullIndex();
+        await indexer.ensureReady();
         const currentFiles = indexer.getStore().getAll();
 
         const query = typeof args['query'] === 'string' ? args['query'] : undefined;
@@ -612,9 +1033,19 @@ export class ToolRegistry {
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
-        await indexer.buildFullIndex();
+        await indexer.ensureReady();
 
-        const reportJson = generateProgressReport(rootPath, { files: indexer.getStore().getAll() });
+        const store = indexer.getStore();
+        const meta = store.getMetadata();
+        const reportJson = generateProgressReport(rootPath, {
+          files: store.getAll(),
+          formatVersion: meta.formatVersion,
+          parserVersion: meta.parserVersion,
+          projectRootHash: meta.projectRootHash,
+          indexedAt: meta.indexedAt,
+          toolVersion: meta.toolVersion,
+          fileCount: meta.fileCount,
+        });
         const budgeted = enforceBudget(reportJson);
 
         logAudit(rootPath, {
@@ -672,6 +1103,171 @@ export class ToolRegistry {
         };
       },
     });
+
+    this.register({
+      name: 'execute_workflow',
+      title: 'Execute Workflow',
+      description: 'Orchestrate engineering execution of a plan or workflow through controlled steps with validation and quality checks',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          title: { type: 'string', description: 'Workflow or run title' },
+          planPath: { type: 'string', description: 'Optional plan path' },
+          steps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: 'Step title' },
+                action: { type: 'string', description: 'Step action or command identifier' },
+              },
+              required: ['title', 'action'],
+            },
+            description: 'Array of execution steps',
+          },
+        },
+        required: ['title', 'steps'],
+      },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const title = String(args['title'] || '');
+        const planPath = typeof args['planPath'] === 'string' ? args['planPath'] : undefined;
+        const stepInputs = Array.isArray(args['steps']) ? args['steps'] as Array<{ title: string; action: string }> : [];
+
+        if (!title || stepInputs.length === 0) {
+          throw new Error('bad_args: title and non-empty steps are required for execute_workflow');
+        }
+
+        const run = await runWorkflow(rootPath, title, stepInputs, planPath);
+        const resText = JSON.stringify(run, null, 2);
+        const budgeted = enforceBudget(resText);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'execute_workflow',
+          argsSummary: JSON.stringify({ title, planPath, stepCount: stepInputs.length }),
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'list_executions',
+      title: 'List Executions',
+      description: 'List historical engineering execution runs and their step statuses',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+        },
+      },
+      annotations: { readOnlyHint: true },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const runs = loadExecutionRuns(rootPath);
+        const resText = JSON.stringify({ executions: runs, count: runs.length }, null, 2);
+        const budgeted = enforceBudget(resText);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'list_executions',
+          argsSummary: '{}',
+          bytesReturned: Buffer.byteLength(budgeted.text, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: budgeted.text }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'checkpoint',
+      title: 'Create Checkpoint',
+      description: 'Create a repository snapshot checkpoint and compute changes since last checkpoint',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+        },
+      },
+      handler: async (args) => {
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+
+        const indexer = this.getIndexerForProject(proj);
+        await indexer.ensureReady();
+        const currentFiles = indexer.getStore().getAll();
+
+        const { snapshot, changes } = createCheckpoint(rootPath, currentFiles);
+        const resText = JSON.stringify({ success: true, snapshotAt: snapshot.at, changes }, null, 2);
+
+        logAudit(rootPath, {
+          time: new Date().toISOString(),
+          tool: 'checkpoint',
+          argsSummary: '{}',
+          bytesReturned: Buffer.byteLength(resText, 'utf8'),
+          redactedCount: 0,
+        });
+
+        return {
+          content: [{ type: 'text', text: resText }],
+        };
+      },
+    });
+
+    this.register({
+      name: 'resolve_approval',
+      title: 'Resolve Approval',
+      description: 'Explicitly approve or deny a pending approval request',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: 'Project ID or name' },
+          requestId: { type: 'string', description: 'Approval request ID' },
+          decision: { type: 'string', enum: ['approved', 'denied'], description: 'Decision' },
+        },
+        required: ['requestId', 'decision'],
+      },
+      handler: async (args, client) => {
+        if (!client || typeof client !== 'string' || !client.trim()) {
+          throw new Error('not_allowed: Client identity is mandatory');
+        }
+        const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+        const proj = this.resolveProject(projectArg);
+        const rootPath = proj.rootPath;
+        const requestId = String(args['requestId'] || '');
+        const decision = String(args['decision'] || '') as 'approved' | 'denied';
+
+        if (args['decidedBy'] !== undefined || args['clientInfo'] !== undefined || (args['args'] && typeof args['args'] === 'object' && (args['args'] as any)['clientInfo'])) {
+          throw new Error('not_allowed: Caller-controlled identity claims in tool arguments (decidedBy / clientInfo) are prohibited and cannot authorize approvals');
+        }
+
+        const updated = resolveApprovalRequest(rootPath, requestId, decision, client, client);
+        if (!updated) {
+          throw new Error(`not_found: Approval request ${requestId} not found`);
+        }
+
+        const resText = JSON.stringify({ success: true, request: updated });
+        return {
+          content: [{ type: 'text', text: resText }],
+        };
+      },
+    });
   }
 
   public register(tool: ToolDefinition) {
@@ -714,10 +1310,87 @@ export class ToolRegistry {
   }
 
   public async execute(name: string, args: Record<string, unknown>, client?: string): Promise<unknown> {
+    if (!client || typeof client !== 'string' || !client.trim()) {
+      throw new Error('not_allowed: Client identity is mandatory');
+    }
+    const clientId = client;
+
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`unknown_tool: Tool ${name} not found`);
     }
-    return await tool.handler(args, client);
+    const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
+    const proj = this.resolveProject(projectArg);
+    const rootPath = proj.rootPath;
+    if (!rootPath) {
+      throw new Error('not_found: Project root could not be resolved (fail closed)');
+    }
+
+    if (isDeniedByDefault(rootPath, name)) {
+      throw new Error(`not_allowed: Tool ${name} is denied by default configuration`);
+    }
+
+    if (requiresApproval(rootPath, name, args)) {
+      if (!rootPath) {
+        throw new Error(`not_allowed: Tool ${name} requires approval but project root could not be resolved (fail closed)`);
+      }
+      const status = checkApprovalStatus(rootPath, name, args, clientId);
+      if (status === 'denied') {
+        throw new Error(`not_allowed: Tool ${name} execution was explicitly denied`);
+      }
+      if (status !== 'approved') {
+        const req = createApprovalRequest(rootPath, name, args, clientId);
+        throw new Error(`needs_approval: Tool ${name} requires approval (id: ${req.id})`);
+      }
+    }
+
+    const startTime = Date.now();
+    let result: unknown;
+    let status: 'success' | 'error' = 'success';
+
+    try {
+      result = await tool.handler(args, client);
+
+      // F-06: Enforce hard ceiling centrally across every ToolRegistry handler
+      result = enforceResultBudget(result);
+
+      // Validate result via quality gates upon successful execution
+      const gateResult = validateToolResult(tool, result);
+      if (!gateResult.valid && gateResult.errors.length > 0) {
+        throw new Error(`quality_gate_failed: ${gateResult.errors.join('; ')}`);
+      }
+    } catch (err: unknown) {
+      status = 'error';
+      throw err;
+    } finally {
+      if (rootPath) {
+        let responseText = '';
+        try {
+          if (result !== undefined) {
+            responseText = JSON.stringify(result);
+          }
+        } catch {
+          responseText = String(result);
+        }
+
+        const redactedCount = redactedInText(responseText);
+        const auditEntry = {
+          id: 'audit-' + crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          tool: name,
+          argsSummary: JSON.stringify(args),
+          client: clientId,
+          status,
+          durationMs: Date.now() - startTime,
+          bytesReturned: Buffer.byteLength(responseText, 'utf8'),
+          redactedCount,
+        };
+
+        logAuditEntry(auditEntry);
+        await logAuditEntryPersistent(rootPath, auditEntry);
+      }
+    }
+
+    return result;
   }
 }

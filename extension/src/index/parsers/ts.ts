@@ -1,4 +1,4 @@
-import { tokenize, Token } from './tokenizer.js';
+import { tokenize, stripCommentsOnly, Token } from './tokenizer.js';
 
 export interface SymbolDef {
   name: string;
@@ -24,14 +24,18 @@ export function parseTS(content: string): ParseResult {
   const imports: string[] = [];
   const todos: TodoItem[] = [];
 
-  const rawLines = content.split('\n');
-  const importRegexRaw = /(?:import\s+(?:[\w*\s{},]+from\s+)?['"]([^'"]+)['"]|import\s*\(['"]([^'"]+)['"]\)|const\s+[\w\s{},]+\s*=\s*require\(['"]([^'"]+)['"]\))/;
+  const codeContent = stripCommentsOnly(content, 'ts');
+  const rawLines = codeContent.split('\n');
+  const importRegexRaw = /(?:import\s+(?:[\w*\s{},]+from\s+)?['"]([^'"]+)['"]|import\s*\(['"]([^'"]+)['"]\)|const\s+[\w\s{},]+\s*=\s*require\(['"]([^'"]+)['"]\)|import\s+[a-zA-Z0-9_$]+\s*=\s*require\(['"]([^'"]+)['"]\))/;
 
   for (let idx = 0; idx < rawLines.length; idx++) {
     const line = rawLines[idx]!;
+    if (line.trim().startsWith('declare module')) {
+      continue;
+    }
     const match = line.match(importRegexRaw);
     if (match) {
-      const p = match[1] || match[2] || match[3];
+      const p = match[1] || match[2] || match[3] || match[4];
       if (p && !imports.includes(p)) {
         imports.push(p);
       }
@@ -62,7 +66,7 @@ export function parseTS(content: string): ParseResult {
   const interfaceRegex = /^\s*(?:export\s+)?interface\s+([a-zA-Z0-9_$]+)/;
   const typeRegex = /^\s*(?:export\s+)?type\s+([a-zA-Z0-9_$]+)\s*=/;
   const enumRegex = /^\s*(?:export\s+)?enum\s+([a-zA-Z0-9_$]+)/;
-  const constRegex = /^\s*(?:export\s+)?const\s+([a-zA-Z0-9_$]+)\s*:/;
+  const constRegex = /^\s*(?:export\s+)?const\s+([a-zA-Z0-9_$]+)\s*(?::|=)/;
   const methodRegex = /^\s*(?:public|private|protected|static|async|\s)*\s*([a-zA-Z0-9_$]+)\s*\([^)]*\)\s*(?::\s*[^{]+)?\s*\{/;
 
   for (let idx = 0; idx < lines.length; idx++) {

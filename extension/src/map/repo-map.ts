@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { IndexStore } from '../index/store.js';
+import { buildDependencyGraph } from '../index/dependency-graph.js';
 
 export interface RepoMapOptions {
   depth?: number | undefined;
@@ -37,12 +38,13 @@ export function buildRepoMap(projectRoot: string, store: IndexStore, options: Re
 
   if (stack.length === 0) stack.push('General');
 
-  // 2. Entry points & Test files & TODO counts
+  // 2. Entry points & Test files & TODO counts & Dependency Graph
   const entryPoints: string[] = [];
   let testFileCount = 0;
   let totalTodos = 0;
   const moduleExports: Record<string, string[]> = {};
-  const dependencyEdges: Record<string, string[]> = {};
+
+  const depGraph = buildDependencyGraph(projectRoot, store);
 
   try {
     const pkgPath = path.join(projectRoot, 'package.json');
@@ -95,11 +97,6 @@ export function buildRepoMap(projectRoot: string, store: IndexStore, options: Re
       moduleExports[relPath] = exports.slice(0, 10);
     }
 
-    // Imports (dependency edges)
-    if (entry.imports && entry.imports.length > 0) {
-      dependencyEdges[relPath] = entry.imports;
-    }
-
     // Build directory tree up to depth
     const parts = relPath.split('/');
     if (parts.length <= depth + 1) {
@@ -121,6 +118,7 @@ export function buildRepoMap(projectRoot: string, store: IndexStore, options: Re
   lines.push(`# Repo Map: ${path.basename(projectRoot)}`);
   lines.push(`- **Stack**: ${stack.join(', ')}`);
   lines.push(`- **Files**: ${totalFiles} | **Lines**: ${totalLines} | **Tests**: ${testFileCount} | **TODOs**: ${totalTodos}`);
+  lines.push(`- **Dependency Intelligence**: ${Object.keys(depGraph.nodes).length} modules analyzed | ${depGraph.cycles.length} circular cycles | ${depGraph.isolated.length} isolated files`);
 
   if (entryPoints.length > 0) {
     lines.push(`- **Entry Points**: ${entryPoints.join(', ')}`);
@@ -140,9 +138,18 @@ export function buildRepoMap(projectRoot: string, store: IndexStore, options: Re
   renderTree(tree);
 
   lines.push(`\n## Key Modules & Exports`);
-  const modEntries = Object.entries(moduleExports).slice(0, 25);
+  const modEntries = Object.entries(moduleExports).slice(0, 20);
   for (const [mod, exp] of modEntries) {
     lines.push(`- \`${mod}\`: ${exp.join(', ')}`);
+  }
+
+  if (depGraph.hubs.length > 0) {
+    lines.push(`\n## Core Hubs (Most Dependents)`);
+    for (const hub of depGraph.hubs.slice(0, 5)) {
+      if (hub.dependentCount > 0) {
+        lines.push(`- \`${hub.path}\`: imported by ${hub.dependentCount} files`);
+      }
+    }
   }
 
   const result = lines.join('\n');

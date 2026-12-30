@@ -31,11 +31,11 @@ export interface KeyValue {
 
 export interface RelayConfig {
   devMode?: boolean | string | undefined;
-  devDeviceKey?: string;
-  deviceKeyHash?: string;
-  tokenSecret?: string;
-  ownerPassHash?: string;
-  allowedRedirectHosts?: string[];
+  devDeviceKey?: string | undefined;
+  deviceKeyHash?: string | undefined;
+  tokenSecret?: string | undefined;
+  ownerPassHash?: string | undefined;
+  allowedRedirectHosts?: string[] | undefined;
 }
 
 export interface Ports {
@@ -47,6 +47,4 @@ export interface Ports {
   config: RelayConfig;
   audit(entry: AuditEntry): void;
   store: KeyValue;
-  clientName?: string;
-  setClientName?(name: string): void;
 }

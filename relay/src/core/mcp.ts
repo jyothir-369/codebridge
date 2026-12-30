@@ -47,7 +47,8 @@ export const INSTRUCTIONS =
 
 export async function handleMcpRequest(
   requestJson: unknown,
-  ports: Ports
+  ports: Ports,
+  clientId?: string
 ): Promise<JsonRpcResponse | null> {
   if (!requestJson || typeof requestJson !== 'object') {
     return makeError(null, JSONRPC_INVALID_REQUEST, 'Invalid JSON-RPC request object');
@@ -72,19 +73,6 @@ export async function handleMcpRequest(
       const clientProtocolVersion = typeof params['protocolVersion'] === 'string'
         ? params['protocolVersion']
         : MCP_PROTOCOL_VERSION;
-
-      const clientInfo = params['clientInfo'] && typeof params['clientInfo'] === 'object'
-        ? (params['clientInfo'] as Record<string, unknown>)
-        : undefined;
-      const clientName = clientInfo && typeof clientInfo['name'] === 'string'
-        ? String(clientInfo['name'])
-        : 'claude';
-
-      if (ports.setClientName) {
-        ports.setClientName(clientName);
-      } else {
-        (ports as any).clientName = clientName;
-      }
 
       const negotiatedVersion = clientProtocolVersion === MCP_PROTOCOL_VERSION
         ? MCP_PROTOCOL_VERSION
@@ -134,6 +122,14 @@ export async function handleMcpRequest(
         ? (params['arguments'] as Record<string, unknown>)
         : {};
 
+      const clientPrincipal = clientId;
+      if (!clientPrincipal) {
+        return makeResult(id, {
+          content: [{ type: 'text', text: 'not_allowed: Missing verified server-authenticated principal (fail closed)' }],
+          isError: true,
+        });
+      }
+
       const callId = ports.randomId('r-');
       const callFrame: CallFrame = {
         type: 'call',
@@ -142,7 +138,7 @@ export async function handleMcpRequest(
         tool: toolName,
         args,
         deadlineMs: 20000,
-        client: ports.clientName || 'claude',
+        client: clientPrincipal,
       };
 
       try {

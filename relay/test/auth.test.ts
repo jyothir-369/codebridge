@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
 import { handle } from '../src/core/router.js';
 import { NodePorts } from '../src/adapters/node/server.js';
 import { signToken, hashPassphrase, verifyPassphrase, base64UrlEncode } from '../src/auth/tokens.js';
@@ -89,7 +92,7 @@ test('Phase 7: Full OAuth flow and security rejection tests', async () => {
 
   // 5. Authorize GET again (now logged in -> renders consent page)
   const authGetLoggedRes = await handle(new Request(authGetUrl, {
-    headers: { 'Cookie': sessionCookie },
+    headers: { 'Cookie': sessionCookie as string },
   }), ports);
   assert.strictEqual(authGetLoggedRes.status, 200);
   const consentHtml = await authGetLoggedRes.text();
@@ -98,7 +101,7 @@ test('Phase 7: Full OAuth flow and security rejection tests', async () => {
   // 6. Authorize POST Consent (allows -> redirects with auth code)
   const consentPostReq = new Request(`${baseUrl}/authorize`, {
     method: 'POST',
-    headers: { 'Cookie': sessionCookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { 'Cookie': sessionCookie as string, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: `action=consent&consent=allow&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(`${baseUrl}/callback`)}&code_challenge=${challenge}&state=xyz123`,
   });
   const consentPostRes = await handle(consentPostReq, ports);
@@ -368,6 +371,8 @@ test('Redirect strict checks: reject localhost.evil.com, 127.0.0.1.evil.com, cla
   }
 });
 
+import { resolveApprovalRequest as resolveRelayApproval, createApprovalRequest as createRelayApproval, loadPendingApprovals as loadRelayPending, saveApprovalConfig as saveRelayConfig } from '../src/core/approval.js';
+
 test('Storage errors fail closed', async () => {
   const ports = new NodePorts();
   ports.config.tokenSecret = 'test-secret-123';
@@ -392,4 +397,141 @@ test('Storage errors fail closed', async () => {
   await assert.rejects(async () => {
     await handle(loginPostReq, ports);
   }, /Storage failure/);
+});
+
+test('F-01: Shared relay approval function rejects omitted, empty, whitespace, and mismatched resolverClient and leaves status pending', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codebridge-relay-f01-'));
+  try {
+    saveRelayConfig(tmpDir, {
+      defaultRequiresApproval: true,
+      approvers: ['admin'],
+      rules: [],
+    });
+
+    const badClients = [undefined, '', '   ', 'unauthorized-client'];
+    for (const badClient of badClients) {
+      const req = createRelayApproval(tmpDir, 'execute_workflow', { task: 'test' }, 'client-user');
+      assert.strictEqual(req.status, 'pending');
+
+      assert.throws(() => {
+        resolveRelayApproval(tmpDir, req.id, 'approved', 'admin', badClient as any);
+      }, /not_allowed/i);
+
+      const pending = loadRelayPending(tmpDir).find(r => r.id === req.id);
+      assert.ok(pending);
+      assert.strictEqual(pending.status, 'pending', `Relay status must remain pending when resolverClient is ${JSON.stringify(badClient)}`);
+    }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('F-01: NodePorts.forward offline approval resolution fails closed on missing/empty/whitespace client identity and succeeds on valid admin client', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codebridge-relay-forward-'));
+  try {
+    saveRelayConfig(tmpDir, {
+      defaultRequiresApproval: true,
+      approvers: ['admin'],
+      rules: [],
+    });
+
+    const ports = new NodePorts();
+    ports.projectRoot = tmpDir;
+
+    const invalidClientCases = [
+      undefined,
+      '',
+      '   ',
+    ];
+
+    for (const invalidClient of invalidClientCases) {
+      const req = createRelayApproval(tmpDir, 'execute_workflow', { task: 'deploy' }, 'client-user');
+      assert.strictEqual(req.status, 'pending');
+
+      const callFrame = {
+        type: 'call' as const,
+        v: 1 as const,
+        id: 'call-' + crypto.randomUUID(),
+        tool: 'resolve_approval',
+        args: {
+          project: tmpDir,
+          requestId: req.id,
+          decision: 'approved' as const,
+        },
+        client: invalidClient as any,
+        deadlineMs: Date.now() + 10000,
+      };
+
+      const res = await ports.forward(callFrame);
+      assert.strictEqual(res.type, 'error');
+      assert.strictEqual((res as any).code, 'not_allowed');
+      assert.ok(/Client connection identity is mandatory|not_allowed/i.test((res as any).message));
+
+      const pending = loadRelayPending(tmpDir).find(r => r.id === req.id);
+      assert.ok(pending);
+      assert.strictEqual(pending.status, 'pending', `Approval request must remain pending for client: ${JSON.stringify(invalidClient)}`);
+      assert.strictEqual(pending.decidedBy, undefined);
+      assert.strictEqual(pending.decidedAt, undefined);
+    }
+
+    // Case: client property genuinely absent (omitted entirely)
+    const reqOmitted = createRelayApproval(tmpDir, 'execute_workflow', { task: 'deploy' }, 'client-user');
+    assert.strictEqual(reqOmitted.status, 'pending');
+
+    const omittedCallFrame: any = {
+      type: 'call',
+      v: 1,
+      id: 'call-' + crypto.randomUUID(),
+      tool: 'resolve_approval',
+      args: {
+        project: tmpDir,
+        requestId: reqOmitted.id,
+        decision: 'approved',
+      },
+      deadlineMs: Date.now() + 10000,
+    };
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(omittedCallFrame, 'client'), false);
+
+    const omittedRes = await ports.forward(omittedCallFrame);
+    assert.strictEqual(omittedRes.type, 'error');
+    assert.strictEqual((omittedRes as any).code, 'not_allowed');
+    assert.ok(/Client connection identity is mandatory|not_allowed/i.test((omittedRes as any).message));
+
+    const pendingOmitted = loadRelayPending(tmpDir).find(r => r.id === reqOmitted.id);
+    assert.ok(pendingOmitted);
+    assert.strictEqual(pendingOmitted.status, 'pending');
+    assert.strictEqual(pendingOmitted.decidedBy, undefined);
+    assert.strictEqual(pendingOmitted.decidedAt, undefined);
+
+    // Positive control: valid admin client identity successfully approves request
+    const positiveReq = createRelayApproval(tmpDir, 'execute_workflow', { task: 'deploy' }, 'client-user');
+    assert.strictEqual(positiveReq.status, 'pending');
+
+    const positiveCallFrame = {
+      type: 'call' as const,
+      v: 1 as const,
+      id: 'call-' + crypto.randomUUID(),
+      tool: 'resolve_approval',
+      args: {
+        project: tmpDir,
+        requestId: positiveReq.id,
+        decision: 'approved' as const,
+      },
+      client: 'admin',
+      deadlineMs: Date.now() + 10000,
+    };
+
+    const positiveRes = await ports.forward(positiveCallFrame);
+    assert.strictEqual(positiveRes.type, 'result');
+    assert.strictEqual((positiveRes as any).ok, true);
+
+    const approved = loadRelayPending(tmpDir).find(r => r.id === positiveReq.id);
+    assert.ok(approved);
+    assert.strictEqual(approved.status, 'approved');
+    assert.strictEqual(approved.decidedBy, 'admin');
+    assert.ok(approved.decidedAt);
+
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
 });

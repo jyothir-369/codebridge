@@ -1,7 +1,7 @@
 import { Ports } from './ports.js';
 import { verifyToken } from '../auth/tokens.js';
 
-export async function guardRequest(request: Request, ports: Ports): Promise<Response | null> {
+export async function guardRequest(request: Request, ports: Ports): Promise<Response | string | null> {
   const url = new URL(request.url);
   const path = url.pathname;
   const baseUrl = `${url.protocol}//${url.host}`;
@@ -35,8 +35,80 @@ export async function guardRequest(request: Request, ports: Ports): Promise<Resp
       });
     }
 
+    const hasClient = 'client' in claims;
+    const rawClient = claims['client'];
+    const hasSub = 'sub' in claims;
+    const rawSub = claims['sub'];
+    let clientId: string | undefined;
+
+    if (hasClient) {
+      if (rawClient !== null && typeof rawClient === 'string') {
+        const trimmed = rawClient.trim();
+        if (trimmed.length > 0) {
+          clientId = trimmed;
+        } else {
+          const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
+          return new Response(JSON.stringify({ error: 'invalid_token', message: 'Token has blank client identity' }), {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+            },
+          });
+        }
+      } else {
+        const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
+        return new Response(JSON.stringify({ error: 'invalid_token', message: 'Token has malformed or null client identity' }), {
+          status: 401,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+          },
+        });
+      }
+    }
+
+    if (hasSub) {
+      if (rawSub !== null && typeof rawSub === 'string') {
+        const trimmed = rawSub.trim();
+        if (trimmed.length > 0) {
+          if (!clientId) {
+            clientId = trimmed;
+          }
+        } else {
+          const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
+          return new Response(JSON.stringify({ error: 'invalid_token', message: 'Token has blank subject identity' }), {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+            },
+          });
+        }
+      } else {
+        const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
+        return new Response(JSON.stringify({ error: 'invalid_token', message: 'Token has malformed or null subject identity' }), {
+          status: 401,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+          },
+        });
+      }
+    }
+
+    if (!clientId) {
+      const resourceMetadataUrl = `${baseUrl}/.well-known/oauth-protected-resource`;
+      return new Response(JSON.stringify({ error: 'invalid_token', message: 'Token lacks valid client or subject identity' }), {
+        status: 401,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+        },
+      });
+    }
+
     // Rate limit check: 60/min per client or IP
-    const clientId = (claims['client'] as string) || request.headers.get('x-forwarded-for') || 'local-client';
     const minuteBucket = Math.floor(Date.now() / 60000);
     const rateKey = `rate_limit:${clientId}:${minuteBucket}`;
     const countStr = await ports.store.get(rateKey);
@@ -50,6 +122,7 @@ export async function guardRequest(request: Request, ports: Ports): Promise<Resp
     }
 
     await ports.store.set(rateKey, String(count + 1));
+    return clientId;
   }
 
   return null;

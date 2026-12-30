@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { SessionManager } from '../src/core/session.js';
 import { WebSocketConnection } from '../src/adapters/node/websocket.js';
-import { CallFrame, ResultFrame } from 'shared/src/index.js';
+import { CallFrame, ResultFrame } from '@codebridge/shared';
 import { EventEmitter } from 'node:events';
 import { Socket } from 'node:net';
 

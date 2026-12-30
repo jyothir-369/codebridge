@@ -7,6 +7,7 @@ import { DEFAULT_TOOLS } from '../../core/mcp.js';
 import { CallFrame, ResultFrame, ErrorFrame, Frame } from '@codebridge/shared';
 import { SessionManager } from '../../core/session.js';
 import { handleWebSocketUpgrade } from './websocket.js';
+import { resolveApprovalRequest } from '../../core/approval.js';
 
 class InMemoryStore implements KeyValue {
   private store = new Map<string, string>();
@@ -33,11 +34,7 @@ export class NodePorts implements Ports {
   store: KeyValue = new InMemoryStore();
   public sessionManager = new SessionManager();
   private auditLogs: AuditEntry[] = [];
-  public clientName?: string;
-
-  setClientName(name: string): void {
-    this.clientName = name;
-  }
+  public projectRoot?: string;
 
   isOnline(): boolean {
     return this.sessionManager.isOnline();
@@ -86,6 +83,71 @@ export class NodePorts implements Ports {
           ],
         },
       };
+    }
+
+    if (call.tool === 'resolve_approval') {
+      try {
+        const rootPath = this.projectRoot;
+        if (!rootPath) {
+          return {
+            type: 'error',
+            v: 1,
+            id: call.id,
+            code: 'not_allowed',
+            message: 'Project root not configured for approvals',
+          };
+        }
+        const args = call.args || {};
+        if (args['decidedBy'] !== undefined || args['clientInfo'] !== undefined || (args['args'] && typeof args['args'] === 'object' && (args['args'] as any)['clientInfo'])) {
+          return {
+            type: 'error',
+            v: 1,
+            id: call.id,
+            code: 'not_allowed',
+            message: 'not_allowed: Caller-controlled identity claims in tool arguments (decidedBy / clientInfo) are prohibited and cannot authorize approvals',
+          };
+        }
+        const requestId = String(args['requestId'] || '');
+        const decision = String(args['decision'] || '') as 'approved' | 'denied';
+        const client = call.client;
+        if (!client || typeof client !== 'string' || !client.trim()) {
+          return {
+            type: 'error',
+            v: 1,
+            id: call.id,
+            code: 'not_allowed',
+            message: 'not_allowed: Client connection identity is mandatory (fail closed)',
+          };
+        }
+        const decidedBy = client;
+        const updated = resolveApprovalRequest(rootPath, requestId, decision, decidedBy, client);
+        if (!updated) {
+          return {
+            type: 'error',
+            v: 1,
+            id: call.id,
+            code: 'not_found',
+            message: `Approval request ${requestId} not found`,
+          };
+        }
+        return {
+          type: 'result',
+          v: 1,
+          id: call.id,
+          ok: true,
+          data: {
+            content: [{ type: 'text', text: JSON.stringify(updated) }],
+          },
+        };
+      } catch (err: any) {
+        return {
+          type: 'error',
+          v: 1,
+          id: call.id,
+          code: 'not_allowed',
+          message: err?.message || String(err),
+        };
+      }
     }
 
     if (call.tool === 'repo_map') {

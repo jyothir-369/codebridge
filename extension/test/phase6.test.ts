@@ -129,14 +129,14 @@ test('Phase 6: Snapshot and changesSince', async () => {
   fs.mkdirSync(path.join(tmpDir, '.codebridge'), { recursive: true });
 
   const oldFiles = {
-    'fileA.ts': 'hashA',
-    'fileB.ts': 'hashB',
-    'fileD.ts': 'hashD',
+    'fileA.ts': '0123456789ab',
+    'fileB.ts': '0123456789cd',
+    'fileD.ts': '0123456789ef',
   };
   saveSnapshot(tmpDir, oldFiles);
 
   const currentFiles = {
-    'fileA.ts': { hash: 'hashA' }, // unchanged
+    'fileA.ts': { hash: '0123456789ab' }, // unchanged
     'fileB.ts': { hash: 'hashB-edited' }, // edited
     'fileC.ts': { hash: 'hashC' }, // added
     // fileD deleted

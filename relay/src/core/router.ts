@@ -49,9 +49,20 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
   if (path === '/mcp') {
     // 3. Guard check (authentication, rate limit)
     const guardRes = await guardRequest(request, ports);
-    if (guardRes) {
+    if (guardRes instanceof Response) {
       return guardRes;
     }
+    if (typeof guardRes !== 'string' || !guardRes.trim()) {
+      const resourceMetadataUrl = `${url.protocol}//${url.host}/.well-known/oauth-protected-resource`;
+      return new Response(JSON.stringify({ error: 'unauthorized', message: 'Missing or invalid verified principal' }), {
+        status: 401,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+        },
+      });
+    }
+    const clientId = guardRes.trim();
 
     if (method === 'GET') {
       return new Response('Method Not Allowed', {
@@ -117,7 +128,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
 
       const results: (JsonRpcResponse | null)[] = [];
       for (const item of parsed) {
-        const res = await handleMcpRequest(item, ports);
+        const res = await handleMcpRequest(item, ports, clientId);
         if (res !== null) {
           results.push(res);
         }
@@ -133,7 +144,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
       });
     }
 
-    const responseObj = await handleMcpRequest(parsed, ports);
+    const responseObj = await handleMcpRequest(parsed, ports, clientId);
     if (responseObj === null) {
       return new Response(null, { status: 202 });
     }

@@ -64,7 +64,7 @@ function writePrivate(file, data) {
 // ---- secrets: same scheme as relay/scripts/secrets.mjs, but reused on re-run so upgrades never break pairing
 function ensureSecrets(rotate) {
   const cfg = loadConfig() ?? {};
-  if (!rotate && cfg.deviceKey && cfg.deviceKeyHash && cfg.tokenSecret && cfg.ownerPassHash) {
+  if (!rotate && cfg.deviceKey && cfg.deviceKeyHash && cfg.tokenSecret && cfg.ownerPassHash && cfg.envelopeSigningKey) {
     return { cfg, passphrase: undefined };
   }
   const passphrase = crypto.randomBytes(16).toString('hex');
@@ -77,6 +77,9 @@ function ensureSecrets(rotate) {
     cfg: {
       ...cfg,
       tokenSecret: crypto.randomBytes(32).toString('hex'),
+      // Separate HMAC key for authorization envelopes, distinct from the
+      // device-authentication key and from the token-signing secret.
+      envelopeSigningKey: crypto.randomBytes(32).toString('hex'),
       deviceKey,
       deviceKeyHash: crypto.createHash('sha256').update(deviceKey).digest('hex'),
       ownerPassHash: `${salt.toString('hex')}:${iterations}:${derived.toString('hex')}`,
@@ -113,9 +116,9 @@ function installExtension(editors) {
   }
 }
 
-function pair(editors, relayUrl, deviceKey) {
+function pair(editors, relayUrl, deviceKey, envelopeSigningKey) {
   step('Pairing the extension with the relay');
-  writePrivate(PAIRING, { relayUrl, deviceKey });
+  writePrivate(PAIRING, { relayUrl, deviceKey, ...(envelopeSigningKey ? { envelopeSigningKey } : {}) });
   const e = editors[0];
   if (!e) {
     warn('No editor command found. After installing the .vsix, run this in VS Code: "CodeBridge: Set Device Key"');
@@ -183,6 +186,7 @@ async function setup() {
         step('Storing secrets in Cloudflare');
         for (const [name, value] of [
           ['TOKEN_SECRET', cfg.tokenSecret], ['OWNER_PASS_HASH', cfg.ownerPassHash], ['DEVICE_KEY_HASH', cfg.deviceKeyHash],
+          ['ENVELOPE_SIGNING_SECRET', cfg.envelopeSigningKey],
         ]) {
           const r = run('npx', ['--yes', 'wrangler', 'secret', 'put', name], { capture: true, input: `${value}\n` });
           if (r.status !== 0) fail(`Could not store ${name}.\n${r.out}`);
@@ -202,7 +206,7 @@ async function setup() {
   if (!dryRun) {
     cfg.relayUrl = relayUrl;
     writePrivate(CONFIG, cfg);
-    pair(editors, relayUrl, cfg.deviceKey);
+    pair(editors, relayUrl, cfg.deviceKey, cfg.envelopeSigningKey);
 
     if (mode === 'cloudflare') {
       step('Checking the live relay');
@@ -242,6 +246,7 @@ async function start() {
   const env = {
     ...process.env, PORT: '8787', TOKEN_SECRET: cfg.tokenSecret, OWNER_PASS_HASH: cfg.ownerPassHash,
     DEVICE_KEY_HASH: cfg.deviceKeyHash, ALLOWED_REDIRECT_HOSTS: ALLOWED_REDIRECTS,
+    ...(cfg.envelopeSigningKey ? { ENVELOPE_SIGNING_SECRET: cfg.envelopeSigningKey } : {}),
   };
   const relay = spawn(win ? 'npx.cmd' : 'npx', ['tsx', 'relay/src/adapters/node/server.ts'], { cwd: ROOT, env, stdio: 'inherit', shell: win });
   const children = [relay];

@@ -4,6 +4,25 @@ import { FRAME_MAX_BYTES } from './limits.js';
 export interface ProjectInfo {
   id: string;
   name: string;
+  rootPath?: string;
+  fileCount?: number;
+  lastChange?: string;
+}
+
+export interface AuthorizationEnvelope {
+  v: number;
+  sessionId: string;
+  tenantId?: string;
+  projects: ProjectInfo[];
+  expiresAt: number;
+  nonce: string;
+  signature: string;
+  /**
+   * Non-secret identifier of the HMAC key that signed this envelope
+   * (`sha256(keyIdSecret)` first 8 hex chars, or an explicit key id).
+   * Lets the verifier select the right key without exposing the secret.
+   */
+  kid?: string;
 }
 
 export interface HelloFrame {
@@ -21,6 +40,8 @@ export interface WelcomeFrame {
   session: string;
   heartbeatMs: number;
   relayVersion?: string;
+  projects?: ProjectInfo[];
+  authEnvelope?: AuthorizationEnvelope;
 }
 
 export interface CallFrame {
@@ -31,6 +52,18 @@ export interface CallFrame {
   args: Record<string, unknown>;
   deadlineMs: number;
   client?: string;
+  /**
+   * Server-authoritative workspace bound to this call's AI-client session.
+   * Set by the relay from its immutable client-to-workspace binding; never
+   * accepted from the caller or from tool arguments.
+   */
+  workspaceId?: string;
+  /**
+   * Server-issued MCP session identity owning this call. Set by the relay from
+   * its own session registry; used only to route to the exact binding. Never
+   * accepted from the caller.
+   */
+  mcpSessionId?: string;
 }
 
 export interface ResultFrame {
@@ -164,15 +197,39 @@ export function decodeFrame(
         return { ok: false, code: 'bad_frame', message: 'Invalid hello frame fields' };
       }
       for (const p of obj['projects']) {
-        if (!p || typeof p !== 'object' || typeof (p as any).id !== 'string' || typeof (p as any).name !== 'string') {
+        if (
+          !p ||
+          typeof p !== 'object' ||
+          typeof (p as any).id !== 'string' ||
+          typeof (p as any).name !== 'string' ||
+          ((p as any).rootPath !== undefined && typeof (p as any).rootPath !== 'string')
+        ) {
           return { ok: false, code: 'bad_frame', message: 'Invalid project entry in hello frame' };
         }
       }
       return { ok: true, frame: parsed as HelloFrame };
     }
     case 'welcome': {
-      if (typeof obj['session'] !== 'string' || typeof obj['heartbeatMs'] !== 'number') {
+      if (
+        typeof obj['session'] !== 'string' ||
+        typeof obj['heartbeatMs'] !== 'number' ||
+        (obj['projects'] !== undefined && !Array.isArray(obj['projects'])) ||
+        (obj['authEnvelope'] !== undefined && (typeof obj['authEnvelope'] !== 'object' || obj['authEnvelope'] === null))
+      ) {
         return { ok: false, code: 'bad_frame', message: 'Invalid welcome frame fields' };
+      }
+      if (Array.isArray(obj['projects'])) {
+        for (const p of obj['projects']) {
+          if (
+            !p ||
+            typeof p !== 'object' ||
+            typeof (p as any).id !== 'string' ||
+            typeof (p as any).name !== 'string' ||
+            ((p as any).rootPath !== undefined && typeof (p as any).rootPath !== 'string')
+          ) {
+            return { ok: false, code: 'bad_frame', message: 'Invalid project entry in welcome frame' };
+          }
+        }
       }
       return { ok: true, frame: parsed as WelcomeFrame };
     }
@@ -244,5 +301,5 @@ export function decodeFrame(
     }
     default:
       return { ok: false, code: 'bad_frame', message: `Unknown frame type: ${type}` };
-  }
+    }
 }

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { TOOL_RESPONSE_MAX } from '@codebridge/shared';
-import { getEnabledProjects, ProjectInfo } from '../workspace/projects.js';
+import { getEnabledProjects, getCanonicalWorkspaceRoot, ProjectInfo } from '../workspace/projects.js';
 import { readProjectFile } from '../workspace/reader.js';
 import { searchCode } from '../workspace/search.js';
 import { getGitHistory } from '../workspace/git.js';
@@ -51,6 +51,8 @@ export interface ToolDefinition {
   };
   handler: (args: Record<string, unknown>, client?: string) => Promise<unknown> | unknown;
 }
+
+import { envelopeKeyId, envelopePayload, resolveSigningKeys, isInsecureSigningSecret } from '@codebridge/shared';
 
 function sanitizeObject(val: unknown, ancestors = new Set<unknown>()): unknown {
   if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
@@ -343,20 +345,255 @@ export class ToolRegistry {
     return indexer;
   }
 
-  private resolveProject(projectIdentifier?: string): ProjectInfo {
-    const projects = getEnabledProjects();
-    if (projects.length === 0) {
-      throw new Error('not_found: No enabled projects found in workspace');
+  private authenticatedSessions = new Map<string, {
+    projects: ProjectInfo[];
+    createdAt: number;
+    bound: boolean;
+    /** Immutable workspace selected for, or bound to, this session. */
+    boundWorkspaceId?: string;
+  }>();
+  private readonly SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+  private usedNonces = new Map<string, number>();
+
+  /**
+   * Resolve the candidate HMAC keys for envelope verification.
+   *
+   * Contract (see relay/src/core/key-contract.ts):
+   * - A dedicated signing key (`envelopeSigningKey`) is the key the relay signs
+   *   envelopes with. It is distributed during pairing and stored in VS Code
+   *   SecretStorage — never in workspace settings, logs, or protocol frames.
+   * - `tokenSecret` / `deviceKey` are accepted only as explicit, configured
+   *   fallbacks for single-secret deployments; an envelope signed with any other
+   *   key is rejected.
+   *
+   * The envelope's non-secret `kid` selects the key deterministically.
+   */
+  private resolveVerificationKeys(secretInput?: unknown): string[] {
+    return resolveSigningKeys(secretInput);
+  }
+
+  public bindSession(sessionId: string, authEnvelope: any, secret?: string | Record<string, unknown>) {
+    if (!sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
+      throw new Error('not_allowed: Session ID is mandatory');
     }
+
+    const keys = this.resolveVerificationKeys(secret);
+    if (keys.length === 0) {
+      throw new Error('not_allowed: A configured signing secret is required to verify an authorization envelope (no insecure defaults)');
+    }
+
+    if (!authEnvelope || Array.isArray(authEnvelope) || typeof authEnvelope !== 'object') {
+      throw new Error('not_allowed: Raw project arrays are prohibited; a signed authorization envelope is required');
+    }
+
+    const env = authEnvelope;
+    if (env.v !== 1) {
+      throw new Error('not_allowed: Authorization envelope version is unsupported');
+    }
+    if (!env.sessionId || typeof env.sessionId !== 'string' || env.sessionId !== sessionId) {
+      throw new Error('not_allowed: Authorization envelope session ID is missing or does not match session');
+    }
+    if (typeof env.expiresAt !== 'number' || !Number.isFinite(env.expiresAt) || Date.now() > env.expiresAt) {
+      throw new Error('not_allowed: Authorization envelope has expired or lacks expiration');
+    }
+    if (!env.nonce || typeof env.nonce !== 'string') {
+      throw new Error('not_allowed: Authorization envelope nonce is missing or invalid');
+    }
+    if (!env.signature || typeof env.signature !== 'string' || !/^[0-9a-f]+$/i.test(env.signature)) {
+      throw new Error('not_allowed: Authorization envelope signature is missing');
+    }
+    if (env.projects !== undefined && !Array.isArray(env.projects)) {
+      throw new Error('not_allowed: Authorization envelope projects are malformed');
+    }
+    if (env.tenantId !== undefined && typeof env.tenantId !== 'string') {
+      throw new Error('not_allowed: Authorization envelope tenant identity is malformed');
+    }
+
+    const payload = envelopePayload(env.sessionId, env.tenantId, env.expiresAt, env.nonce, env.projects || []);
+
+    // `kid` (if present) pins the key: only a key that hashes to it may verify.
+    const kid = typeof env.kid === 'string' && env.kid ? env.kid : undefined;
+    const keyRing = kid
+      ? keys.filter(k => envelopeKeyId(k) === kid)
+      : keys;
+    if (keyRing.length === 0) {
+      throw new Error('not_allowed: Authorization envelope was signed with an unknown key id');
+    }
+
+    let verified = false;
+    let lastErr: unknown = null;
+    for (const key of keyRing) {
+      try {
+        const expectedSig = crypto.createHmac('sha256', key).update(payload).digest('hex');
+        const sigBuf = Buffer.from(env.signature, 'hex');
+        const expectedBuf = Buffer.from(expectedSig, 'hex');
+        if (sigBuf.length === expectedBuf.length && crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+          verified = true;
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!verified) {
+      throw new Error('not_allowed: Invalid authorization envelope signature validation failed');
+    }
+
+    // Purge expired nonces
+    const now = Date.now();
+    for (const [nonce, expiresAt] of this.usedNonces.entries()) {
+      if (now > expiresAt) {
+        this.usedNonces.delete(nonce);
+      }
+    }
+
+    // Validate replay (nonce check) AFTER all structural, expiration, and cryptographic signature validations pass
+    if (this.usedNonces.has(env.nonce)) {
+      throw new Error('not_allowed: Authorization envelope nonce replay detected');
+    }
+
+    // Bounded replay tracking (max 10000 nonces, fail closed if capacity exhausted)
+    if (this.usedNonces.size >= 10000) {
+      throw new Error('not_allowed: Authorization envelope nonce cache capacity exhausted; failing closed');
+    }
+    this.usedNonces.set(env.nonce, env.expiresAt);
+
+    const projectsList = env.projects || [];
+    const authorizedProjects = projectsList.map((p: any) => Object.freeze({
+      id: String(p.id || ''),
+      name: String(p.name || ''),
+      rootPath: String(p.rootPath || ''),
+      fileCount: p.fileCount || 0,
+      lastChange: p.lastChange || '',
+    })).filter((p: ProjectInfo) => p.id && p.name && p.rootPath);
+
+    const frozenProjects = Object.freeze([...authorizedProjects]);
+
+    const existing = this.authenticatedSessions.get(sessionId);
+    if (existing && existing.bound) {
+      // Immutable bindings: once bound, subsequent re-binding with different/expanded projects must be rejected (scope escalation prevention)
+      const existingIds = new Set(existing.projects.map(p => p.id));
+      const newIds = new Set(frozenProjects.map(p => p.id));
+      if (existingIds.size !== newIds.size || [...newIds].some(id => !existingIds.has(id))) {
+        throw new Error('not_allowed: Session binding is immutable and cannot be modified or escalated');
+      }
+      return;
+    }
+
+    this.authenticatedSessions.set(sessionId, {
+      projects: frozenProjects as unknown as ProjectInfo[],
+      createdAt: Date.now(),
+      bound: true,
+    });
+  }
+
+  public invalidateSession(sessionId: string) {
+    if (!sessionId) return;
+    this.authenticatedSessions.delete(sessionId);
+  }
+
+  /**
+   * Establish the immutable workspace binding for an authenticated session.
+   * The workspace must be authorized by the session's signed envelope. Once set
+   * it cannot be changed: no tool argument may switch a bound session elsewhere.
+   */
+  public bindWorkspace(sessionId: string, workspaceId: string): void {
+    if (!sessionId || typeof sessionId !== 'string' || !sessionId.trim()) {
+      throw new Error('not_allowed: Session ID is mandatory for workspace binding');
+    }
+    if (!workspaceId || typeof workspaceId !== 'string' || !workspaceId.trim()) {
+      throw new Error('not_allowed: Workshop ID is mandatory for workspace binding');
+    }
+    const sessionAuth = this.authenticatedSessions.get(sessionId);
+    if (!sessionAuth) {
+      throw new Error(`not_allowed: Session ${sessionId} is not authenticated or authorized`);
+    }
+    const authorized = sessionAuth.projects.some(p => p.id === workspaceId);
+    if (!authorized) {
+      throw new Error(`not_allowed: Workspace ${workspaceId} is not authorized for session ${sessionId}`);
+    }
+    if (sessionAuth.boundWorkspaceId && sessionAuth.boundWorkspaceId !== workspaceId) {
+      throw new Error(`not_allowed: Workspace binding is immutable for session ${sessionId}`);
+    }
+    sessionAuth.boundWorkspaceId = workspaceId;
+  }
+
+  public getBoundWorkspace(sessionId: string): string | null {
+    return this.authenticatedSessions.get(sessionId)?.boundWorkspaceId ?? null;
+  }
+
+  private resolveProject(projectIdentifier?: string, client?: string): ProjectInfo {
+    if (!client || typeof client !== 'string' || !client.trim()) {
+      throw new Error('not_allowed: Client/session identity is mandatory for workspace resolution');
+    }
+    const sessionAuth = this.authenticatedSessions.get(client);
+    if (!sessionAuth) {
+      throw new Error(`not_allowed: Session ${client} is not authenticated or authorized (explicit pre-authorization required)`);
+    }
+
+    // Real session TTL enforcement
+    if (Date.now() - sessionAuth.createdAt > this.SESSION_TTL_MS) {
+      this.authenticatedSessions.delete(client);
+      throw new Error(`not_allowed: Session ${client} has expired (TTL exceeded)`);
+    }
+
+    const authProjects = sessionAuth.projects;
+    if (authProjects.length === 0) {
+      throw new Error(`not_allowed: Session ${client} has no authorized workspaces (fail closed)`);
+    }
+
+    // Immutable workspace binding wins over any caller-supplied project argument.
+    // Once a session is bound, a different project argument is a spoofing attempt.
+    const boundId = sessionAuth.boundWorkspaceId;
+    if (boundId) {
+      const boundProject = authProjects.find(p => p.id === boundId);
+      if (!boundProject) {
+        throw new Error(`not_allowed: Bound workspace ${boundId} is no longer authorized for session ${client}`);
+      }
+      if (projectIdentifier) {
+        const requested = this.matchProject(projectIdentifier, authProjects);
+        if (!requested || requested.id !== boundId) {
+          throw new Error(
+            `not_allowed: Session ${client} is bound to workspace ${boundId}; ` +
+            `project argument "${projectIdentifier}" cannot switch the bound workspace`
+          );
+        }
+      }
+      return boundProject;
+    }
+
+    let found: ProjectInfo;
     if (!projectIdentifier) {
-      return projects[0]!;
+      if (authProjects.length > 1) {
+        throw new Error('not_allowed: Multiple authorized workspaces require an explicit project identifier for this session');
+      }
+      found = authProjects[0]!;
+    } else {
+      const matches = this.matchProject(projectIdentifier, authProjects);
+      if (!matches) {
+        throw new Error(`not_allowed: Project ${projectIdentifier} not found or unauthorized for session ${client} (cross-workspace denial)`);
+      }
+      found = matches;
     }
-    const resolvedTarget = path.resolve(projectIdentifier);
-    const found = projects.find(p => p.id === projectIdentifier || p.name === projectIdentifier || path.resolve(p.rootPath) === resolvedTarget);
-    if (!found) {
-      throw new Error(`not_found: Project ${projectIdentifier} not found or not enabled`);
-    }
+
     return found;
+  }
+
+  /**
+   * Match a project identifier (workspace id or canonical root) uniquely.
+   * Returns undefined when there is no match or when the id is ambiguous.
+   */
+  private matchProject(identifier: string, projects: ProjectInfo[]): ProjectInfo | undefined {
+    const resolvedTarget = path.resolve(identifier);
+    const canonicalTarget = getCanonicalWorkspaceRoot(identifier);
+    const matches = projects.filter(p =>
+      p.id === identifier ||
+      path.resolve(p.rootPath) === resolvedTarget ||
+      getCanonicalWorkspaceRoot(p.rootPath) === canonicalTarget
+    );
+    if (matches.length !== 1) return undefined;
+    return matches[0];
   }
 
   private registerDefaults() {
@@ -372,7 +609,7 @@ export class ToolRegistry {
         required: ['text'],
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const text = args['text'] !== undefined ? String(args['text']) : JSON.stringify(args);
         return {
           content: [{ type: 'text', text }],
@@ -389,7 +626,7 @@ export class ToolRegistry {
         properties: {},
       },
       annotations: { readOnlyHint: true },
-      handler: async () => {
+      handler: async (_args, client = 'default-client') => {
         const projects = getEnabledProjects();
         const payload = JSON.stringify({ projects, count: projects.length }, null, 2);
 
@@ -425,9 +662,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         let pathsToRead: string[] = [];
@@ -538,9 +775,9 @@ export class ToolRegistry {
         required: ['query'],
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const query = String(args['query'] || '');
         const isRegex = Boolean(args['regex']);
         const globFilter = typeof args['glob'] === 'string' ? args['glob'] : undefined;
@@ -577,9 +814,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const filePath = typeof args['path'] === 'string' ? args['path'] : undefined;
         const since = typeof args['since'] === 'string' ? args['since'] : undefined;
         const limit = typeof args['limit'] === 'number' ? args['limit'] : 20;
@@ -614,9 +851,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const diags = getDiagnostics(proj.rootPath);
 
         const filePathFilter = typeof args['path'] === 'string' ? args['path'] : undefined;
@@ -652,9 +889,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const depth = typeof args['depth'] === 'number' ? args['depth'] : 2;
         const subpath = typeof args['path'] === 'string' ? args['path'] : undefined;
 
@@ -693,9 +930,9 @@ export class ToolRegistry {
         required: ['name'],
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const name = String(args['name'] || '');
         const kind = typeof args['kind'] === 'string' ? args['kind'] : undefined;
         const references = Boolean(args['references']);
@@ -737,14 +974,14 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
         const limit = typeof args['limit'] === 'number' ? args['limit'] : undefined;
         const offset = typeof args['offset'] === 'number' ? args['offset'] : undefined;
         const importsOffset = typeof args['importsOffset'] === 'number' ? args['importsOffset'] : undefined;
         const resolvedImportsOffset = typeof args['resolvedImportsOffset'] === 'number' ? args['resolvedImportsOffset'] : undefined;
         const dependentsOffset = typeof args['dependentsOffset'] === 'number' ? args['dependentsOffset'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
 
         const indexer = this.getIndexerForProject(proj);
         await indexer.ensureReady();
@@ -798,14 +1035,14 @@ export class ToolRegistry {
         required: ['task'],
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
         const task = String(args['task'] || '');
         const maxBytes = typeof args['maxBytes'] === 'number' ? args['maxBytes'] : undefined;
         const options = args['options'] && typeof args['options'] === 'object' && !Array.isArray(args['options'])
           ? args['options'] as Parameters<typeof prepareTaskContext>[4]
           : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -842,9 +1079,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -922,7 +1159,7 @@ export class ToolRegistry {
       },
       handler: async (args, client) => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -984,9 +1221,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -1027,9 +1264,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -1075,9 +1312,9 @@ export class ToolRegistry {
         },
         required: ['title', 'markdown'],
       },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const title = String(args['title'] || '');
@@ -1129,9 +1366,9 @@ export class ToolRegistry {
         },
         required: ['title', 'steps'],
       },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const title = String(args['title'] || '');
@@ -1171,9 +1408,9 @@ export class ToolRegistry {
         },
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const runs = loadExecutionRuns(rootPath);
@@ -1204,9 +1441,9 @@ export class ToolRegistry {
           project: { type: 'string', description: 'Project ID or name' },
         },
       },
-      handler: async (args) => {
+      handler: async (args, client = 'default-client') => {
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
 
         const indexer = this.getIndexerForProject(proj);
@@ -1248,7 +1485,7 @@ export class ToolRegistry {
           throw new Error('not_allowed: Client identity is mandatory');
         }
         const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-        const proj = this.resolveProject(projectArg);
+        const proj = this.resolveProject(projectArg, client);
         const rootPath = proj.rootPath;
         const requestId = String(args['requestId'] || '');
         const decision = String(args['decision'] || '') as 'approved' | 'denied';
@@ -1320,11 +1557,19 @@ export class ToolRegistry {
       throw new Error(`unknown_tool: Tool ${name} not found`);
     }
     const projectArg = typeof args['project'] === 'string' ? args['project'] : undefined;
-    const proj = this.resolveProject(projectArg);
+    const proj = this.resolveProject(projectArg, clientId);
     const rootPath = proj.rootPath;
     if (!rootPath) {
       throw new Error('not_found: Project root could not be resolved (fail closed)');
     }
+
+    // Handlers must execute against the resolved workspace, never against a
+    // caller-supplied project selector. Re-write the argument to the resolved
+    // workspace id so handler-level resolveProject() calls agree with this
+    // authorization decision (no spoofing, no mid-request switch).
+    const effectiveArgs: Record<string, unknown> = projectArg !== undefined
+      ? { ...args, project: proj.id }
+      : args;
 
     if (isDeniedByDefault(rootPath, name)) {
       throw new Error(`not_allowed: Tool ${name} is denied by default configuration`);
@@ -1349,7 +1594,7 @@ export class ToolRegistry {
     let status: 'success' | 'error' = 'success';
 
     try {
-      result = await tool.handler(args, client);
+      result = await tool.handler(effectiveArgs, client);
 
       // F-06: Enforce hard ceiling centrally across every ToolRegistry handler
       result = enforceResultBudget(result);

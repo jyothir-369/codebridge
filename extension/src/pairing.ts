@@ -54,6 +54,9 @@ export function registerPairingHandler(
         .getConfiguration('codebridge')
         .update('relayUrl', pairing.relayUrl, vscode.ConfigurationTarget.Global);
       await context.secrets.store('codebridge.deviceKey', pairing.deviceKey);
+      if (pairing.envelopeSigningKey) {
+        await context.secrets.store('codebridge.envelopeSigningKey', pairing.envelopeSigningKey);
+      }
       try {
         fs.rmSync(PAIRING_FILE, { force: true }); // one-time use
       } catch {}

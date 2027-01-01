@@ -9,6 +9,7 @@ import { parsePython } from '../src/index/parsers/python.js';
 import { Indexer } from '../src/index/indexer.js';
 import { buildDependencyGraph } from '../src/index/dependency-graph.js';
 import { ToolRegistry } from '../src/tools/registry.js';
+import { getEnabledProjects } from '../src/workspace/projects.js';
 import { buildRepoMap } from '../src/map/repo-map.js';
 import * as vscode from 'vscode';
 
@@ -127,39 +128,67 @@ test('All three adjacency offsets, valid JSON, strict byte limits, and cycle sem
   }
 });
 
+function createIsolatedSampleProject(): { projectRoot: string; cleanup: () => void } {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codebridge-sample-'));
+  fs.cpSync(path.resolve('fixtures/sample-project'), tmpDir, { recursive: true });
+  return {
+    projectRoot: tmpDir,
+    cleanup: () => {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
+}
+
 test('Dependency Graph builds successfully on sample project', async () => {
-  const indexer = new Indexer(sampleProjectRoot);
-  await indexer.buildFullIndex();
-  const store = indexer.getStore();
-  const graph = buildDependencyGraph(sampleProjectRoot, store);
-  assert.ok(graph.nodes);
-  assert.ok(Object.keys(graph.nodes).length > 0);
-  assert.ok(Array.isArray(graph.cycles));
-  assert.ok(Array.isArray(graph.hubs));
-  assert.ok(Array.isArray(graph.isolated));
+  const { projectRoot, cleanup } = createIsolatedSampleProject();
+  try {
+    const indexer = new Indexer(projectRoot);
+    await indexer.buildFullIndex();
+    const store = indexer.getStore();
+    const graph = buildDependencyGraph(projectRoot, store);
+    assert.ok(graph.nodes);
+    assert.ok(Object.keys(graph.nodes).length > 0);
+    assert.ok(Array.isArray(graph.cycles));
+    assert.ok(Array.isArray(graph.hubs));
+    assert.ok(Array.isArray(graph.isolated));
+  } finally {
+    cleanup();
+  }
 });
 
 test('Dependency Graph resolves relative imports and tracks dependents', async () => {
-  const indexer = new Indexer(sampleProjectRoot);
-  await indexer.buildFullIndex();
-  const store = indexer.getStore();
-  const graph = buildDependencyGraph(sampleProjectRoot, store);
-  const indexNode = graph.nodes['src/index.ts'];
-  assert.ok(indexNode);
-  assert.ok(indexNode.resolvedImports.includes('src/auth.ts'));
-  assert.ok(indexNode.resolvedImports.includes('src/users.ts'));
+  const { projectRoot, cleanup } = createIsolatedSampleProject();
+  try {
+    const indexer = new Indexer(projectRoot);
+    await indexer.buildFullIndex();
+    const store = indexer.getStore();
+    const graph = buildDependencyGraph(projectRoot, store);
+    const indexNode = graph.nodes['src/index.ts'];
+    assert.ok(indexNode);
+    assert.ok(indexNode.resolvedImports.includes('src/auth.ts'));
+    assert.ok(indexNode.resolvedImports.includes('src/users.ts'));
 
-  const authNode = graph.nodes['src/auth.ts'];
-  assert.ok(authNode);
-  assert.ok(authNode.dependents.includes('src/index.ts'));
+    const authNode = graph.nodes['src/auth.ts'];
+    assert.ok(authNode);
+    assert.ok(authNode.dependents.includes('src/index.ts'));
+  } finally {
+    cleanup();
+  }
 });
 
 test('Repo map includes dependency intelligence metrics', async () => {
-  const indexer = new Indexer(sampleProjectRoot);
-  await indexer.buildFullIndex();
-  const mapText = buildRepoMap(sampleProjectRoot, indexer.getStore(), { depth: 2 });
-  assert.ok(mapText.includes('Dependency Intelligence'));
-  assert.ok(mapText.includes('Core Hubs'));
+  const { projectRoot, cleanup } = createIsolatedSampleProject();
+  try {
+    const indexer = new Indexer(projectRoot);
+    await indexer.buildFullIndex();
+    const mapText = buildRepoMap(projectRoot, indexer.getStore(), { depth: 2 });
+    assert.ok(mapText.includes('Dependency Intelligence'));
+    assert.ok(mapText.includes('Core Hubs'));
+  } finally {
+    cleanup();
+  }
 });
 
 test('Dependency Graph explicitly tests all three adjacency offsets (importsOffset, resolvedImportsOffset, dependentsOffset)', async () => {
@@ -350,6 +379,15 @@ test('Registry-level ToolRegistry.execute("dependency_graph") integration: all t
     (vscode.workspace as any).workspaceFolders = [
       { name: 'graph-proj', uri: { fsPath: tmpDir } }
     ];
+    const secureSecret = 'secure-token-secret-12345';
+    const { SessionManager } = await import('../../relay/dist/src/core/session.js');
+    const sm = new SessionManager(secureSecret);
+    const projects = getEnabledProjects();
+    for (const p of projects) {
+      sm.registerAuthorizedWorkspace(p);
+    }
+    const authEnv = sm.generateAuthEnvelope({ sessionId: 'test-client', tenantId: null } as any, projects);
+    registry.bindSession('test-client', authEnv, secureSecret);
 
     try {
       // 1. Test all three adjacency offsets
@@ -360,7 +398,7 @@ test('Registry-level ToolRegistry.execute("dependency_graph") integration: all t
         importsOffset: 10,
         resolvedImportsOffset: 0,
         dependentsOffset: 0,
-      })) as { content: Array<{ type: string; text: string }> };
+      }, 'test-client')) as { content: Array<{ type: string; text: string }> };
 
       assert.ok(res);
       assert.ok(Array.isArray(res.content));
@@ -387,7 +425,7 @@ test('Registry-level ToolRegistry.execute("dependency_graph") integration: all t
         project: tmpDir,
         limit: 5,
         offset: page1.nextOffset,
-      })) as { content: Array<{ type: string; text: string }> };
+      }, 'test-client')) as { content: Array<{ type: string; text: string }> };
 
       const page2 = JSON.parse(resPage2.content[0]!.text);
       const page1Keys = Object.keys(page1.nodes);

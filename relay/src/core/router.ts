@@ -10,6 +10,22 @@ import {
   JSONRPC_INVALID_REQUEST,
 } from '@codebridge/shared';
 
+/**
+ * If a response issued an MCP session identity, surface it as `Mcp-Session-Id`
+ * so clients use the server-generated value on subsequent requests. Responses
+ * that issue no identity receive no header.
+ */
+function issuedSessionHeaders(ports: Ports, responses: (JsonRpcResponse | null)[]): Record<string, string> {
+  for (const res of responses) {
+    const result = res?.result as { mcpSessionId?: unknown } | undefined;
+    const issued = result && typeof result.mcpSessionId === 'string' ? result.mcpSessionId : null;
+    if (issued && typeof ports.resolveMcpSession === 'function' && ports.resolveMcpSession(issued)) {
+      return { 'Mcp-Session-Id': issued };
+    }
+  }
+  return {};
+}
+
 export async function handle(request: Request, ports: Ports): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -52,7 +68,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
     if (guardRes instanceof Response) {
       return guardRes;
     }
-    if (typeof guardRes !== 'string' || !guardRes.trim()) {
+    if (!guardRes || typeof guardRes === 'object' && !('clientId' in guardRes)) {
       const resourceMetadataUrl = `${url.protocol}//${url.host}/.well-known/oauth-protected-resource`;
       return new Response(JSON.stringify({ error: 'unauthorized', message: 'Missing or invalid verified principal' }), {
         status: 401,
@@ -62,7 +78,18 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
         },
       });
     }
-    const clientId = guardRes.trim();
+    const principal = guardRes as { clientId: string; tenantId: string | null };
+    const clientId = principal.clientId.trim();
+    if (!clientId) {
+      const resourceMetadataUrl = `${url.protocol}//${url.host}/.well-known/oauth-protected-resource`;
+      return new Response(JSON.stringify({ error: 'unauthorized', message: 'Missing verified client identity' }), {
+        status: 401,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl}"`,
+        },
+      });
+    }
 
     if (method === 'GET') {
       return new Response('Method Not Allowed', {
@@ -128,7 +155,7 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
 
       const results: (JsonRpcResponse | null)[] = [];
       for (const item of parsed) {
-        const res = await handleMcpRequest(item, ports, clientId);
+        const res = await handleMcpRequest(item, ports, principal, request);
         if (res !== null) {
           results.push(res);
         }
@@ -140,18 +167,24 @@ export async function handle(request: Request, ports: Ports): Promise<Response> 
 
       return new Response(JSON.stringify(results), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          ...issuedSessionHeaders(ports, results),
+        },
       });
     }
 
-    const responseObj = await handleMcpRequest(parsed, ports, clientId);
+    const responseObj = await handleMcpRequest(parsed, ports, principal, request);
     if (responseObj === null) {
       return new Response(null, { status: 202 });
     }
 
     return new Response(JSON.stringify(responseObj), {
       status: 200,
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...issuedSessionHeaders(ports, [responseObj]),
+      },
     });
   }
 

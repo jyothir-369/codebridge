@@ -22,19 +22,74 @@ class InMemoryStore implements KeyValue {
   }
 }
 
+const INSECURE_TOKEN_SECRETS = new Set(['default-token-secret', 'default-token-secret-change-me']);
+
 export class NodePorts implements Ports {
   config: RelayConfig = {
     devMode: process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? '1' : undefined,
     ...(process.env['DEVICE_KEY_HASH'] ? { deviceKeyHash: process.env['DEVICE_KEY_HASH'] } : {}),
-    ...(process.env['DEV_MODE'] === '1' || process.env['DEV_MODE'] === 'true' ? { devDeviceKey: process.env['DEV_DEVICE_KEY'] || 'dev-secret-key', tokenSecret: process.env['TOKEN_SECRET'] || 'default-token-secret-change-me' } : {}),
-    ...(process.env['TOKEN_SECRET'] ? { tokenSecret: process.env['TOKEN_SECRET'] } : {}),
+    // Development credentials must be configured explicitly. No insecure default key or token secret.
+    ...(process.env['DEV_DEVICE_KEY'] ? { devDeviceKey: process.env['DEV_DEVICE_KEY'] } : {}),
+    ...(process.env['TOKEN_SECRET'] && !INSECURE_TOKEN_SECRETS.has(process.env['TOKEN_SECRET'])
+      ? { tokenSecret: process.env['TOKEN_SECRET'] }
+      : {}),
+    ...(process.env['ENVELOPE_SIGNING_SECRET'] && !INSECURE_TOKEN_SECRETS.has(process.env['ENVELOPE_SIGNING_SECRET'])
+      ? { envelopeSigningSecret: process.env['ENVELOPE_SIGNING_SECRET'] }
+      : {}),
     ...(process.env['OWNER_PASS_HASH'] ? { ownerPassHash: process.env['OWNER_PASS_HASH'] } : {}),
     allowedRedirectHosts: process.env['ALLOWED_REDIRECT_HOSTS'] ? process.env['ALLOWED_REDIRECT_HOSTS'].split(',') : ['localhost', '127.0.0.1'],
   };
   store: KeyValue = new InMemoryStore();
-  public sessionManager = new SessionManager();
+  public sessionManager = new SessionManager(process.env['TOKEN_SECRET'] && !INSECURE_TOKEN_SECRETS.has(process.env['TOKEN_SECRET']) ? process.env['TOKEN_SECRET'] : '');
+  constructor() {
+    const envelopeKey = process.env['ENVELOPE_SIGNING_SECRET'];
+    if (envelopeKey && !INSECURE_TOKEN_SECRETS.has(envelopeKey)) {
+      this.sessionManager.setEnvelopeSigningSecret(envelopeKey);
+    }
+  }
   private auditLogs: AuditEntry[] = [];
   public projectRoot?: string;
+
+  public registerAuthorizedWorkspace(project: { id: string; name: string; rootPath: string }, tenantId?: string) {
+    this.sessionManager.registerAuthorizedWorkspace(project, tenantId);
+  }
+
+  public getAuthorizedWorkspaces(tenantId?: string) {
+    return this.sessionManager.getAuthorizedWorkspaces(tenantId);
+  }
+
+  public clearAuthorizedWorkspaces() {
+    this.sessionManager.clearAuthorizedWorkspaces();
+  }
+
+  public getEnvelopeSigningSecret(): string {
+    return this.sessionManager.getEnvelopeSigningSecret();
+  }
+
+  public resolveClientWorkspace(clientId: string, tenantId: string | null = null, mcpSessionId: string | null = null) {
+    return this.sessionManager.resolveClientWorkspace(clientId, tenantId, mcpSessionId);
+  }
+
+  public establishClientWorkspaceBinding(
+    clientId: string,
+    tenantId: string | null,
+    workspaceHint?: string,
+    mcpSessionId: string | null = null
+  ) {
+    return this.sessionManager.establishClientWorkspaceBinding(clientId, tenantId, workspaceHint, mcpSessionId);
+  }
+
+  public createMcpSession(clientId: string, tenantId: string | null) {
+    return this.sessionManager.createMcpSession(clientId, tenantId);
+  }
+
+  public resolveMcpSession(mcpSessionId: string | null | undefined) {
+    return this.sessionManager.resolveMcpSession(mcpSessionId);
+  }
+
+  public revokeMcpSession(mcpSessionId: string) {
+    this.sessionManager.revokeMcpSession(mcpSessionId);
+  }
 
   isOnline(): boolean {
     return this.sessionManager.isOnline();
@@ -261,8 +316,13 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
 
       const deviceKeyHash = process.env['DEVICE_KEY_HASH'] || ports.config.deviceKeyHash;
       const devMode = ports.config.devMode === '1' || ports.config.devMode === true || process.env['DEV_MODE'] === '1';
-      if (!deviceKeyHash && !devMode && !ports.config.devDeviceKey) {
+      if (!deviceKeyHash && !devMode && !ports.config.tokenSecret) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\nMissing DEVICE_KEY_HASH');
+        socket.destroy();
+        return;
+      }
+      if (devMode && !deviceKeyHash && !ports.config.tokenSecret && !ports.config.devDeviceKey) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\nDEV_MODE requires an explicit DEV_DEVICE_KEY');
         socket.destroy();
         return;
       }
@@ -271,16 +331,19 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
       if (providedKey) {
         if (deviceKeyHash) {
           const providedHash = crypto.createHash('sha256').update(providedKey).digest('hex');
-          if (providedHash === deviceKeyHash) {
+          const a = Buffer.from(providedHash);
+          const b = Buffer.from(deviceKeyHash);
+          if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
             preAuthenticated = true;
           } else {
             socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
             socket.destroy();
             return;
           }
-        } else {
-          const devKey = process.env['DEV_DEVICE_KEY'] || ports.config.devDeviceKey || 'dev-secret-key';
-          if (providedKey === devKey) {
+        } else if (ports.config.devDeviceKey) {
+          const a = Buffer.from(providedKey);
+          const b = Buffer.from(ports.config.devDeviceKey);
+          if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
             preAuthenticated = true;
           } else {
             socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -292,17 +355,7 @@ export function createServer(ports: NodePorts = new NodePorts(), port = 8787): h
 
       handleWebSocketUpgrade(req, socket as import('node:net').Socket, head, undefined, undefined, (conn) => {
         const sessionId = ports.randomId('s-');
-        ports.sessionManager.handleConnect(conn, sessionId, ports.config, preAuthenticated);
-        if (preAuthenticated) {
-          const welcomeFrame: Frame = {
-            type: 'welcome',
-            v: 1,
-            session: sessionId,
-            heartbeatMs: 25000,
-            relayVersion: '1.0.0',
-          };
-          conn.send(welcomeFrame);
-        }
+        ports.sessionManager.handleConnect(conn, sessionId, ports.config);
       });
     } else {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');

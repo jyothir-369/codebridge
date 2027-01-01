@@ -1,7 +1,19 @@
 import { Ports } from './ports.js';
 import { verifyToken } from '../auth/tokens.js';
 
-export async function guardRequest(request: Request, ports: Ports): Promise<Response | string | null> {
+export interface VerifiedPrincipal {
+  /** Server-derived principal identity (from the verified token's client/sub claim). */
+  clientId: string;
+  /** Verified tenant claim, if the token carries one. Never caller-supplied. */
+  tenantId: string | null;
+}
+
+function extractVerifiedTenant(claims: Record<string, unknown>): string | null {
+  const raw = claims['tenantId'] !== undefined ? claims['tenantId'] : claims['tenant'];
+  return typeof raw === 'string' && raw.trim() ? raw : null;
+}
+
+export async function guardRequest(request: Request, ports: Ports): Promise<Response | VerifiedPrincipal | null> {
   const url = new URL(request.url);
   const path = url.pathname;
   const baseUrl = `${url.protocol}//${url.host}`;
@@ -122,7 +134,7 @@ export async function guardRequest(request: Request, ports: Ports): Promise<Resp
     }
 
     await ports.store.set(rateKey, String(count + 1));
-    return clientId;
+    return { clientId, tenantId: extractVerifiedTenant(claims) };
   }
 
   return null;
